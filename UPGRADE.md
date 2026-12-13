@@ -69,7 +69,10 @@ curl -s https://api.github.com/repos/lxhyl/scanevm/releases | jq length
 | `README.md:257,262` | 下载链接与 curl 命令改为自有仓库 |
 | `.github/workflows/release.yml:106,114` | release body 里的安装命令改为自有仓库 |
 
-**验证**：`grep -rn "lxhyl" install.sh Cargo.toml README.md .github/` → 无输出
+**验证**：`grep -rn "lxhyl" . --exclude-dir=node_modules --exclude-dir=.git` → 只剩本文件的历史记录
+
+⚠️ 早期写法只查了 4 个路径，**漏掉了 `src/`、`scripts/` 等目录**。
+全仓扫描后确认其余目录无残留（src 里没有自更新 URL 或 UA 字符串）。
 
 ### 仍未做：需要你打第一个 tag
 
@@ -128,3 +131,44 @@ git push origin v0.3.2
 
 - **不是网站，是 Rust CLI**。工作台只能登记为「下载」条目。
 - **`install.sh` 的 REPO 和 release body 都指向 `lxhyl/scanevm`**，而 `CoderWade/scanevm` 的 Releases 是 0 个 —— 按 README 装的人装的是别人的二进制。
+
+## 补正（R12 复审后，2026-12-14）
+
+### 1. `cargo install scanevm` 装的是上游包
+
+实测 crates.io：
+
+```bash
+curl -s https://crates.io/api/v1/crates/scanevm | jq '.crate | {max_version, repository}'
+# { "max_version": "0.3.2", "repository": "https://github.com/lxhyl/scanevm" }
+
+curl -s https://crates.io/api/v1/crates/scanevm/owners | jq
+# { "users": [{ "login": "lxhyl", ... }] }   ← 唯一 owner 是上游作者
+```
+
+结论：`cargo install scanevm` 装的是 **lxhyl 的二进制**，与"分发链路指向自有仓库"的目标矛盾。
+已改为：
+
+```sh
+cargo install --git https://github.com/CoderWade/scanevm
+```
+
+要真正接管 `cargo install scanevm`，需要上游在 crates.io 加你为 owner，
+或发布到不同的 crate 名（如 `scanevm-cli`）。
+
+### 2. 首个 Release 尚未产出 —— 合并前必须先验证
+
+`CoderWade/scanevm` 当前 Releases 为 0。而 `install.sh` / README 都已经
+指向 `releases/latest/download/...`。**如果先合并 main，再按 README 安装会 404。**
+
+上线顺序必须是：
+
+1. 在分支上或打预发布 tag 跑一遍 `release.yml`，确认 4 个平台产物都产出
+   （需要确认 Actions 有 `contents: write` 权限，且仓库 Actions 已启用）
+2. 确认 `https://github.com/CoderWade/scanevm/releases/latest/download/scanevm-<target>.tar.gz` 可下载
+3. 再合并 main / 对外公布安装命令
+
+### 3. 版本号
+
+`Cargo.toml` 仍是 `0.3.2`，与上游同版本。自有首次发布建议升到 `0.3.3`
+或带后缀（`0.3.2-cw.1`），否则无法从版本号区分上游与本仓库的构建。
