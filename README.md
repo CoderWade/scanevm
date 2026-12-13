@@ -254,12 +254,12 @@ cargo install scanevm
 
 ### Pre-built binary
 
-Download from [Releases](https://github.com/lxhyl/scanevm/releases/latest) and put it on your `$PATH`.
+Download from [Releases](https://github.com/CoderWade/scanevm/releases/latest) and put it on your `$PATH`.
 
 ### Auto-install / update script
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lxhyl/scanevm/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/CoderWade/scanevm/main/install.sh | sh
 ```
 
 Re-run anytime to update to the latest version.

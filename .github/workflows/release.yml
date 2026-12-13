@@ -103,7 +103,7 @@ jobs:
 
             **macOS/Linux (auto-update):**
             ```sh
-            curl -fsSL https://raw.githubusercontent.com/lxhyl/scanevm/main/install.sh | sh
+            curl -fsSL https://raw.githubusercontent.com/CoderWade/scanevm/main/install.sh | sh
             ```
 
             **cargo:**
@@ -111,7 +111,7 @@ jobs:
             cargo install scanevm
             ```
 
-            See [README](https://github.com/lxhyl/scanevm#readme) for full docs.
+            See [README](https://github.com/CoderWade/scanevm#readme) for full docs.
           files: dist/*
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}

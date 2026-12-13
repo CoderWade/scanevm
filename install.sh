@@ -1,10 +1,10 @@
 #!/usr/bin/env sh
 # Install or update scanevm to the latest release.
-# Usage: curl -fsSL https://raw.githubusercontent.com/lxhyl/scanevm/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/CoderWade/scanevm/main/install.sh | sh
 
 set -e
 
-REPO="lxhyl/scanevm"
+REPO="CoderWade/scanevm"
 BIN="scanevm"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 

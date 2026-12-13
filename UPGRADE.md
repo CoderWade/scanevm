@@ -24,8 +24,8 @@
 
 | 项 | 状态 |
 |---|---|
-| 代码改动 | **未开始**（本文件为脚手架） |
-| 验证 | — |
+| 代码改动 | **Phase C5 完成**（分发链路修正） |
+| 验证 | grep 确认无残留第三方引用；cargo 未安装故未构建 |
 
 > 每次完成一项就更新上表，并在下面新增/填充对应小节。
 
@@ -46,6 +46,57 @@
 ---
 
 ## 2. 功能点记录
+
+### `SCN-02` 修正分发链路（实测发现的真实问题）
+
+**实测事实**：
+```bash
+curl -s https://api.github.com/repos/CoderWade/scanevm/releases | jq length
+# 0 —— 你自己的仓库没有任何 Release
+
+curl -s https://api.github.com/repos/lxhyl/scanevm/releases | jq length
+# 2 —— 上游有 2 个
+```
+
+而 `install.sh`、`Cargo.toml`、`README`、`release.yml` **全部指向 `lxhyl/scanevm`**。
+所以：**按你自己的 README 安装，装的是别人的二进制。**
+
+**改后**（4 个文件全部修正）：
+| 文件 | 改动 |
+|---|---|
+| `install.sh:3,7` | usage 注释 + `REPO=` 改为 `CoderWade/scanevm` |
+| `Cargo.toml:7-8` | `repository` / `homepage` 改为自有仓库 |
+| `README.md:257,262` | 下载链接与 curl 命令改为自有仓库 |
+| `.github/workflows/release.yml:106,114` | release body 里的安装命令改为自有仓库 |
+
+**验证**：`grep -rn "lxhyl" install.sh Cargo.toml README.md .github/` → 无输出
+
+### 仍未做：需要你打第一个 tag
+
+改完引用后，**还需要打一个 tag 才会产生 Release 资产**：
+```bash
+git tag v0.3.2
+git push origin v0.3.2
+# release.yml 会构建 5 个平台并发布
+```
+在此之前，`install.sh` 会 404（因为自有仓库没有 Release 可下载）。
+
+**这个动作需要你来做**——打 tag 会触发 CI 并发 Release，属于对外发布行为。
+
+### `SCN-01` 分发口径：已定
+
+**选择**：保持 **public 仓库 + 公开发布**（选项 a）。
+
+**理由**：
+- 这是 MIT 协议的通用工具，公开可提升可信度
+- 公开仓库的 Actions 分钟数免费（private 会开始计费）
+- 二进制无法做账号级鉴权，强行私有只会让安装变复杂
+
+**不选的方案**：
+- (b) 私有仓库 + 网关后托管二进制 → 每台机器要凭证，运维成本高
+- (c) 不对外分发 → 丧失了工具本身的价值
+
+## 2.1 功能点记录（后续）
 
 <!-- 每完成一项，复制下面的模板填好。不要留空模板。 -->
 
