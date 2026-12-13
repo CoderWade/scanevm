@@ -106,9 +106,9 @@ jobs:
             curl -fsSL https://raw.githubusercontent.com/CoderWade/scanevm/main/install.sh | sh
             ```
 
-            **cargo:**
+            **cargo (from source):**
             ```sh
-            cargo install scanevm
+            cargo install --git https://github.com/CoderWade/scanevm
             ```
 
             See [README](https://github.com/CoderWade/scanevm#readme) for full docs.

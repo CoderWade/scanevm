@@ -246,10 +246,23 @@ scanevm source 0x... -c eth --no-cache   # skip cache read + write
 
 ## Installation
 
-### cargo
+### cargo（从源码构建）
+
+> ⚠️ **不要用 `cargo install scanevm`**：crates.io 上的 `scanevm` 包
+> 的 owner 是上游作者 `lxhyl`（已实测 `/api/v1/crates/scanevm/owners`），
+> 装下来的是**上游的二进制**，不是这个仓库的代码。
+
+从本仓库构建：
 
 ```sh
-cargo install scanevm
+cargo install --git https://github.com/CoderWade/scanevm
+```
+
+或克隆后本地构建：
+
+```sh
+git clone https://github.com/CoderWade/scanevm
+cd scanevm && cargo install --path .
 ```
 
 ### Pre-built binary
