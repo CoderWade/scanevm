@@ -33,7 +33,7 @@
 
 ## 1. 本项目涉及的改造项
 
-来自 `workspace/workspace-refactor-plan.md` §6。**勾选表示该项目的这一项已完成并写进了下面的记录。**
+来自 `workspace/docs/planning/workspace-refactor-plan.md` §6。**勾选表示该项目的这一项已完成并写进了下面的记录。**
 
 | 完成 | 改造项 | 说明 |
 |---|---|---|
