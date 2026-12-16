@@ -20,3 +20,7 @@
 ### 运维 / 部署 / 操作手册
 
 - [运维手册（Runbook）· scanevm](./ops/RUNBOOK.md) — `ops/RUNBOOK.md`
+
+### 设计
+
+- [功能点清单](./design/FEATURES.md) — `design/FEATURES.md`
