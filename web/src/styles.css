@@ -141,23 +141,51 @@ a { color: var(--accent); }
   border-top-color: var(--accent); animation: spin 0.8s linear infinite;
 }
 
-/* workspace badge (SSO) */
-.ws-badge { display: inline-flex; align-items: center; gap: 6px; margin-left: 4px; }
-.ws-user {
-  display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 2px;
-  border-radius: 999px; text-decoration: none; color: var(--text); font-size: 12px;
-  background: var(--search-bg);
-}
-.ws-avatar {
-  display: grid; place-items: center; width: 20px; height: 20px; border-radius: 999px;
-  background: var(--accent); color: #fff; font-size: 10px; font-weight: 700;
-}
-.ws-name { max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ws-logout, .ws-login-link {
+/* workspace account menu (SSO) */
+.ws-login-link {
   padding: 3px 8px; border-radius: 999px; text-decoration: none; color: var(--text2);
   font-size: 12px; background: var(--search-bg);
 }
-.ws-logout:hover, .ws-login-link:hover { color: var(--text); background: var(--chip-hover); }
+.ws-login-link:hover { color: var(--text); background: var(--chip-hover); }
+.ws-account { position: relative; }
+.ws-account-trigger {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 2px;
+  border: 0; border-radius: 999px; background: var(--search-bg); color: var(--text);
+  font-size: 12px; cursor: pointer;
+}
+.ws-account-trigger:hover { background: var(--chip-hover); }
+.ws-account-trigger svg { color: var(--text2); transition: transform 0.15s ease; flex-shrink: 0; }
+.ws-account-trigger svg.is-open { transform: rotate(180deg); }
+.ws-avatar {
+  display: grid; place-items: center; width: 20px; height: 20px; border-radius: 999px;
+  background: var(--accent); color: #fff; font-size: 10px; font-weight: 700; flex-shrink: 0;
+}
+.ws-avatar-lg { width: 34px; height: 34px; font-size: 13px; }
+.ws-account-text {
+  display: grid; gap: 0; text-align: left; line-height: 1.2; max-width: 140px;
+}
+.ws-account-text strong {
+  font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ws-account-text small {
+  font-size: 10px; color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ws-account-pop {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 240;
+  min-width: 230px; padding: 6px; background: var(--menu-bg);
+  border-radius: 9px; box-shadow: var(--shadow); backdrop-filter: blur(20px);
+}
+.ws-account-head { display: flex; align-items: center; gap: 10px; padding: 8px 8px 10px; }
+.ws-account-head > div { display: grid; gap: 1px; min-width: 0; }
+.ws-account-head strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-account-head span { font-size: 11px; color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-account-pop hr { margin: 4px 0; border: 0; border-top: 1px solid var(--sep); }
+.ws-account-pop > a {
+  display: block; width: 100%; padding: 7px 10px; border-radius: 7px;
+  font-size: 13px; text-align: left; color: var(--text); text-decoration: none;
+}
+.ws-account-pop > a:hover { background: var(--row-hover); }
+.ws-account-pop > a.danger { color: var(--err); }
 
 /* ---------------------------------------------------------------- custom chain select */
 .chain-dd { position: relative; flex-shrink: 0; }
@@ -448,7 +476,7 @@ a { color: var(--accent); }
   .w-title { font-size: 26px; }
   .w-examples { justify-content: flex-start; }
   .w-head { width: 100%; }
-  .ws-name { display: none; }
+  .ws-account-text { display: none; }
   #q { font-size: 16px; }
   .code-actions { top: 6px; right: 10px; }
 }
