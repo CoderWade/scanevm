@@ -146,3 +146,14 @@ export interface MeResponse {
   appCode: string;
   workspaceUrl?: string;
 }
+
+export interface DecompileResponse {
+  chain_id: number;
+  address: string;
+  codehash?: string;
+  solidity: string;
+  functions: number;
+  blocks: number;
+  notes?: string[];
+  kept_at?: string;
+}

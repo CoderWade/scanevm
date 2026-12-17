@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import type { ChainInfo } from "../lib/types";
 import { api } from "../lib/api";
+import { ChainSelect } from "./ChainSelect";
 
 export function SearchBar({
   chains,
@@ -19,8 +20,6 @@ export function SearchBar({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const mainnets = chains.filter((c) => !c.testnet);
-  const testnets = chains.filter((c) => c.testnet);
   const selected = chains.find((c) => c.id === chainId);
 
   async function submit(e: FormEvent) {
@@ -47,31 +46,7 @@ export function SearchBar({
 
   return (
     <form className={`searchbar ${compact ? "compact" : ""}`} onSubmit={submit} role="search">
-      <label className="chain-select">
-        <span className="sr-only">链</span>
-        <select
-          value={chainId}
-          onChange={(e) => onChainChange(Number(e.target.value))}
-          title="默认链（裸地址使用）"
-        >
-          <optgroup label="主网">
-            {mainnets.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.title}
-              </option>
-            ))}
-          </optgroup>
-          {testnets.length > 0 && (
-            <optgroup label="测试网">
-              {testnets.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.title}
-                </option>
-              ))}
-            </optgroup>
-          )}
-        </select>
-      </label>
+      <ChainSelect chains={chains} value={chainId} onChange={onChainChange} />
       <input
         className="search-input"
         value={q}

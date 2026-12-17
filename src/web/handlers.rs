@@ -21,6 +21,7 @@ use crate::tx::trace_tx;
 use crate::util::{checksum, keccak_hex, now_rfc3339, run_limited, to_hex};
 
 use super::auth::{self, Session};
+use super::decompile;
 use super::{error_response, AppState};
 
 const VIEW_PERM: &str = "scanevm.core.view";
@@ -804,6 +805,129 @@ pub async fn v1_analysis_get(
         "address": checksum(&address),
         "codehash": codehash,
         "reading": reading,
+        "kept_at": kept_at,
+    });
+    if let Ok(serialized) = serde_json::to_string(&body) {
+        cache.put(&key, &serialized, None);
+    }
+    Ok(json_ok(body))
+}
+
+#[derive(Deserialize)]
+pub struct DecompileQuery {
+    refresh: Option<String>,
+}
+
+fn decompile_cache_key(chain_id: u64, address: &str, codehash: &str) -> String {
+    let short: String = codehash.trim_start_matches("0x").chars().take(12).collect();
+    format!("decompiled_v2|{chain_id}|{}|{short}", address.to_ascii_lowercase())
+}
+
+/// 未验证合约的服务端反编译（evmole CFG + 符号执行，输出 Solidity 伪代码）。
+pub async fn v1_decompile(
+    State(state): State<AppState>,
+    Extension(_sess): Extension<Session>,
+    Path((chain_s, addr_s)): Path<(String, String)>,
+    Query(q): Query<DecompileQuery>,
+) -> std::result::Result<Response, ApiError> {
+    let chain = assert_chain(&chain_s)?;
+    let address = normalize_address(&addr_s)?;
+    let cfg = Config::load();
+    let es = etherscan_for(&cfg, &chain);
+    let reader = Reader::new(chain, es.as_ref(), false);
+    let code = reader.code(&address).await.map_err(ApiError::from)?;
+    if code.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "该地址没有合约代码",
+        ));
+    }
+    // 极端大字节码保护（EVM 上限 24KB，给足余量；避免分析器内存/CPU 放大）
+    if code.len() > 131_072 {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "bad_input",
+            "合约字节码过大，超出反编译上限",
+        ));
+    }
+    let codehash = keccak_hex(&code);
+    if codehash.len() != 66 || !codehash[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "codehash 计算异常",
+        ));
+    }
+    let cache = Cache::new(false);
+    let key = decompile_cache_key(chain.chain_id, &address, &codehash);
+    let want_refresh = bool_refresh(q.refresh.as_deref());
+    let refresh = want_refresh
+        && allow_refresh(&state, &format!("decompile|{}|{}", chain.chain_id, codehash));
+    if !refresh {
+        if let Some(raw) = cache.get(&key) {
+            if let Ok(mut value) = serde_json::from_str::<Value>(&raw) {
+                // 缓存只按 codehash 键控；同一字节码可能部署在多链/多地址，
+                // 命中缓存时必须用当前请求的 chain_id / address 覆盖响应字段。
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("chain_id".into(), json!(chain.chain_id));
+                    obj.insert("address".into(), json!(checksum(&address)));
+                    obj.insert("codehash".into(), json!(codehash));
+                }
+                return Ok(json_ok(value));
+            }
+        }
+    }
+
+    // 1) 先用 evmole 提取函数选择器（不占扫描信号量，纯本地）
+    let code_for_sels = code.clone();
+    let selectors = tokio::task::spawn_blocking(move || {
+        let info = evmole::contract_info(
+            evmole::ContractInfoArgs::new(&code_for_sels)
+                .with_selectors()
+                .with_state_mutability(),
+        );
+        info.functions
+            .unwrap_or_default()
+            .iter()
+            .map(|f| format!("0x{}", f.selector.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+            .collect::<Vec<String>>()
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("selector task failed: {e}")))?;
+
+    // 2) 4byte 名字解析：不占用扫描信号量，失败静默忽略
+    let names = decompile::lookup_signatures(&selectors).await;
+
+    // 3) CPU 密集反编译：仅在此时占用扫描并发许可
+    let _permit = acquire_scan(&state).await?;
+    let chain_name = chain.name.to_string();
+    let chain_id = chain.chain_id;
+    let address_clone = address.clone();
+    let codehash_clone = codehash.clone();
+    let code_for_dec = code.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        decompile::decompile_contract(
+            &code_for_dec,
+            &chain_name,
+            chain_id,
+            &checksum(&address_clone),
+            &codehash_clone,
+            &names,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("decompile task failed: {e}")))?;
+
+    let kept_at = now_rfc3339();
+    let body = json!({
+        "chain_id": chain.chain_id,
+        "address": checksum(&address),
+        "codehash": codehash,
+        "solidity": result.text,
+        "functions": result.functions,
+        "blocks": result.blocks,
+        "notes": result.notes,
         "kept_at": kept_at,
     });
     if let Ok(serialized) = serde_json::to_string(&body) {

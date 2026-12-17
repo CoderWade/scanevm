@@ -39,6 +39,7 @@ sha2 = "0.10"
 base64 = "0.22"
 url = "2"
 evmole = { version = "0.10.2", features = ["serde"] }
+alloy-primitives = { version = "1", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = "z"

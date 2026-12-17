@@ -11,6 +11,7 @@
 //!   ETHERSCAN_API_KEYS       可选的 Etherscan key 池（提高 provider 覆盖）
 
 pub mod auth;
+pub mod decompile;
 pub mod handlers;
 
 use std::collections::HashMap;
@@ -137,6 +138,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/contracts/:chain/:address/analysis",
             get(handlers::v1_analysis_get),
+        )
+        .route(
+            "/api/v1/contracts/:chain/:address/decompile",
+            get(handlers::v1_decompile),
         )
         .fallback(handlers::spa_handler)
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))

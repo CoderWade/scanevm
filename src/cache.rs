@@ -90,10 +90,14 @@ impl Cache {
         let Ok(serialized) = serde_json::to_string(&entry) else {
             return;
         };
-        // Write to a temp file then rename so readers never see a partial file.
-        let tmp = path.with_extension("tmp");
+        // 原子写：先写同目录唯一临时文件再 rename，避免并发写/读到半截文件。
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
         if std::fs::write(&tmp, serialized.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 

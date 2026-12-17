@@ -6,6 +6,7 @@ import type {
   ChainInfo,
   CodeResponse,
   ContractResponse,
+  DecompileResponse,
   SourceReport,
 } from "../lib/types";
 import { formatAgo, formatBytes, pushRecent, shortAddress } from "../lib/format";
@@ -80,6 +81,9 @@ export function ContractView({
   const [implBundle, setImplBundle] = useState<BundleResponse | null>(null);
   const [rootCode, setRootCode] = useState<CodeResponse | null>(null);
   const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
+  const [decompile, setDecompile] = useState<DecompileResponse | null>(null);
+  const [decompileError, setDecompileError] = useState<string | null>(null);
+  const [decompileLoading, setDecompileLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [detailNote, setDetailNote] = useState<string | null>(null);
@@ -107,6 +111,9 @@ export function ContractView({
       setImplBundle(null);
       setRootCode(null);
       setAnalysis(null);
+      setDecompile(null);
+      setDecompileError(null);
+      setDecompileLoading(false);
       setData(null);
       try {
         const contract = await api.contract(chainNum, addressParam, refresh, signal);
@@ -119,18 +126,27 @@ export function ContractView({
           const main = bundle.files.find((f) => f.main) || bundle.files[0];
           if (main) setSelectedKey(`root:${main.path}`);
         } else if (contract.root.code && contract.root.code.size > 0) {
-          // 未验证合约：取字节码与 evmole 分析
-          const [code, ana] = await Promise.allSettled([
+          // 未验证合约：取字节码、evmole 分析与服务端反编译
+          setSelectedKey("decompiled");
+          setDecompileLoading(true);
+          const [code, ana, dec] = await Promise.allSettled([
             api.code(chainNum, contract.root.address, signal),
-            api.analysis(chainNum, contract.root.address, signal),
+            api.analysis(chainNum, contract.root.address, false, signal),
+            api.decompile(chainNum, contract.root.address, false, signal),
           ]);
           if (code.status === "fulfilled") setRootCode(code.value);
           if (ana.status === "fulfilled") {
             setAnalysis(ana.value);
-          } else if (ana.status === "rejected") {
+          } else if (ana.status === "rejected" && (ana.reason as Error).name !== "AbortError") {
             setDetailNote(`字节码分析失败：${(ana.reason as Error).message}`);
           }
-          if (code.status === "fulfilled") setSelectedKey("bytecode");
+          if (dec.status === "fulfilled") {
+            setDecompile(dec.value);
+            setDecompileError(null);
+          } else if (dec.status === "rejected" && (dec.reason as Error).name !== "AbortError") {
+            setDecompileError((dec.reason as Error).message);
+          }
+          setDecompileLoading(false);
         }
 
         // 单实现代理：同时取实现的源码 bundle
@@ -180,6 +196,22 @@ export function ContractView({
     [chainNum, addressParam, chainInfo, onAuthLost]
   );
 
+  const retryDecompile = useCallback(async () => {
+    if (!data) return;
+    const signal = abortRef.current?.signal;
+    setDecompileLoading(true);
+    setDecompileError(null);
+    try {
+      const dec = await api.decompile(chainNum, data.root.address, false, signal);
+      setDecompile(dec);
+    } catch (e) {
+      if ((e as Error).name === "AbortError") return;
+      setDecompileError((e as Error).message);
+    } finally {
+      setDecompileLoading(false);
+    }
+  }, [chainNum, data]);
+
   useEffect(() => {
     void load(false);
     return () => abortRef.current?.abort();
@@ -217,8 +249,8 @@ export function ContractView({
   const implFiles = files.filter((f) => f.scope === "impl");
   const hasRootSource = rootFiles.length > 0;
   const selected = useMemo(() => {
-    if (selectedKey === "bytecode" || selectedKey === "analysis") {
-      return { kind: selectedKey as "bytecode" | "analysis" };
+    if (selectedKey === "bytecode" || selectedKey === "analysis" || selectedKey === "decompiled") {
+      return { kind: selectedKey as "bytecode" | "analysis" | "decompiled" };
     }
     const [scope, ...rest] = selectedKey.split(":");
     const path = rest.join(":");
@@ -252,15 +284,22 @@ export function ContractView({
         key: "unverified",
         title: rootReport.source?.meta.name || "未验证合约",
         subtitle: formatBytes(rootReport.code.size),
-        hint: "字节码 + evmole 分析",
+        hint: "反编译 + 字节码 + evmole 分析",
         files: [
+          { path: "decompiled", subtitle: "Decompiled.sol" },
           { path: "bytecode", subtitle: "bytecode" },
           ...(analysis ? [{ path: "analysis", subtitle: "evmole 分析" }] : []),
         ],
         activePath:
-          selected?.kind === "bytecode" ? "bytecode" : selected?.kind === "analysis" ? "analysis" : null,
+          selected?.kind === "decompiled"
+            ? "decompiled"
+            : selected?.kind === "bytecode"
+              ? "bytecode"
+              : selected?.kind === "analysis"
+                ? "analysis"
+                : null,
         onSelect: (p) => {
-          setSelectedKey(p === "analysis" ? "analysis" : "bytecode");
+          setSelectedKey(p === "analysis" ? "analysis" : p === "decompiled" ? "decompiled" : "bytecode");
           setSidebarOpen(false);
         },
       });
@@ -436,11 +475,13 @@ export function ContractView({
             <span className="mono viewer-path">
               {selected?.kind === "file"
                 ? `${selected.file.scope === "impl" ? "impl · " : ""}${selected.file.path}`
-                : selected?.kind === "analysis"
-                  ? "evmole 分析"
-                  : selected?.kind === "bytecode"
-                    ? "bytecode"
-                    : "未选择文件"}
+                : selected?.kind === "decompiled"
+                  ? "Decompiled.sol"
+                  : selected?.kind === "analysis"
+                    ? "evmole 分析"
+                    : selected?.kind === "bytecode"
+                      ? "bytecode"
+                      : "未选择文件"}
             </span>
             <div className="viewer-actions">
               {selected?.kind === "file" && (
@@ -463,7 +504,32 @@ export function ContractView({
                   </button>
                 </>
               )}
-              {selected?.kind === "bytecode" && (
+              {selected?.kind === "decompiled" &&
+              (decompile ? (
+                <Suspense fallback={<div className="state-panel compact">加载代码查看器…</div>}>
+                  <CodeViewer
+                    value={decompile.solidity}
+                    language="solidity"
+                    dark={dark}
+                    searchSignal={searchSignal}
+                  />
+                </Suspense>
+              ) : decompileLoading ? (
+                <div className="state-panel compact">
+                  <div className="spinner" aria-hidden="true" />
+                  <p className="dim">正在反编译（服务端 evmole 分析）…</p>
+                </div>
+              ) : (
+                <div className="state-panel compact">
+                  <p className="error-text">{decompileError || "反编译结果不可用"}</p>
+                  <div className="state-actions">
+                    <button type="button" className="btn small" onClick={() => void retryDecompile()}>
+                      重试反编译
+                    </button>
+                  </div>
+                </div>
+              ))}
+            {selected?.kind === "bytecode" && (
                 <button
                   type="button"
                   className="btn ghost small"
@@ -473,6 +539,26 @@ export function ContractView({
                 >
                   复制
                 </button>
+              )}
+              {selected?.kind === "decompiled" && decompile && (
+                <>
+                  <button
+                    type="button"
+                    className="btn ghost small"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(decompile.solidity).then(() => setDetailNote("反编译代码已复制")).catch(() => setDetailNote("复制失败，请手动选择代码复制"));
+                    }}
+                  >
+                    复制
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost small"
+                    onClick={() => setSearchSignal((n) => n + 1)}
+                  >
+                    搜索
+                  </button>
+                </>
               )}
             </div>
           </div>

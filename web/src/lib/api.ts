@@ -4,6 +4,7 @@ import type {
   ChainInfo,
   CodeResponse,
   ContractResponse,
+  DecompileResponse,
   MeResponse,
   TxTrace,
 } from "./types";
@@ -93,9 +94,14 @@ export const api = {
       `/api/v1/contracts/${encodeURIComponent(String(chain))}/${encodeURIComponent(address)}/code`,
       sig(signal)
     ),
-  analysis: (chain: number | string, address: string, signal?: AbortSignal) =>
+  analysis: (chain: number | string, address: string, refresh = false, signal?: AbortSignal) =>
     request<AnalysisResponse>(
-      `/api/v1/contracts/${encodeURIComponent(String(chain))}/${encodeURIComponent(address)}/analysis`,
+      `/api/v1/contracts/${encodeURIComponent(String(chain))}/${encodeURIComponent(address)}/analysis${refresh ? "?refresh=1" : ""}`,
+      sig(signal)
+    ),
+  decompile: (chain: number | string, address: string, refresh = false, signal?: AbortSignal) =>
+    request<DecompileResponse>(
+      `/api/v1/contracts/${encodeURIComponent(String(chain))}/${encodeURIComponent(address)}/decompile${refresh ? "?refresh=1" : ""}`,
       sig(signal)
     ),
   tx: (chain: number | string, hash: string, signal?: AbortSignal) =>

@@ -40,7 +40,8 @@
 | `GET /api/v1/contracts/:chain/:address/code` | 字节码、codehash、size、delegation | 同上 |
 | `GET /api/v1/contracts/:chain/:address/bundle` | 已验证源码多文件与 metadata（未验证返回错误） | 同上 |
 | `GET /api/v1/contracts/:chain/:address/abi` | 合约 ABI | 同上 |
-| `GET/POST /api/v1/contracts/:chain/:address/analysis` | evmole 0.10.2 服务端字节码分析（函数选择器/参数/可变性/存储槽/metadata/proxy）；结果按 codehash 缓存；POST 回写结果 | 同上 |
+| `GET /api/v1/contracts/:chain/:address/analysis` | evmole 0.10.2 服务端字节码分析（函数选择器/参数/可变性/存储槽/metadata/proxy）；结果按 codehash 缓存 | 同上 |
+| `GET /api/v1/contracts/:chain/:address/decompile` | 未验证合约服务端反编译（evmole CFG + 栈式符号执行 + 4byte 函数名解析），输出 Solidity 伪代码 `solidity`、函数/块计数；按 codehash 缓存、60s 刷新冷却 | 同上 |
 | `GET /api/v1/tx/:chain/:hash` | 交易调用序合约列表（trace → Blockscout / 公共 RPC → receipt 回退，`incomplete` 标记） | 同上 |
 | `GET /`、静态资源 | Vite 构建的 SPA（`web/dist`）；HTML 受会话门禁，`/assets/*` 公开长缓存 | 页面会话 |
 | 门禁 | `/api/*` 必须有效会话 + `scanevm.core.view`；页面未登录 302 工作台 `/login?return_to=...`；`?_ws=` 落地换票并 302 去 query | `resolve_session`（30s wsid 回查、fail-closed） |
@@ -55,7 +56,8 @@
 |---|---|
 | 搜索栏 | 链选择（主网/测试网）、地址/交易哈希/浏览器链接解析；解析失败错误提示 |
 | 首页 | 介绍、示例入口（USDC 代理 / Uniswap 交易 / Base 未验证合约）、最近记录（localStorage） |
-| 合约视图 | 元信息（名称/编译器/许可证/大小/代理类型/状态）、源码文件树（按目录分组 + 筛选）、CodeMirror 语法高亮（Solidity/Vyper/JSON）、复制/搜索、代理实现与 facets 导航、未验证合约字节码 + evmole 分析表 |
+| 合约视图 | 元信息（名称/编译器/许可证/大小/代理类型/状态）、源码文件树（按目录分组 + 筛选）、CodeMirror 语法高亮（Solidity/Vyper/JSON）、复制/搜索、代理实现与 facets 导航、未验证合约 Decompiled.sol 反编译视图 + 字节码 + evmole 分析表 |
+| 链选择器 | 自建下拉（分组主网/测试网、搜索链名/别名/chain id、键盘 ↑↓/Home/End/Enter/Escape、Portal 定位与上下翻转、选中态） |
 | 交易视图 | 交易概览（block/status/source/frames）、调用序合约表（名称/源码状态按需补全，限并发 3）、跳转合约、incomplete/notes 提示 |
 | 统一退出/徽标 | 右上角工作台身份（workspaceUrl 来自 `/api/auth/me`）与「退出」链接跳工作台 `/logout`；登录失效提示 |
 | 体验 | 亮/暗主题切换持久化、hash 路由分享（`#a=chain:addr`、`#tx=chain:hash`）、CodeMirror 按需 chunk（首包约 80KB gzip）、移动端侧栏抽屉 |
@@ -69,7 +71,7 @@
 
 ## 4. 构建与测试
 
-- Rust：`cargo build --release`（CLI + API，Rust >= 1.90 因 evmole 0.10.2）；`cargo test`（95 通过 / 5 ignored，含 web auth/handlers 单元测试）。
+- Rust：`cargo build --release`（CLI + API，Rust >= 1.90 因 evmole 0.10.2）；`cargo test`（100 通过 / 6 ignored，含 web auth/handlers/decompile 单元测试）。
 - 前端：`cd web && npm ci && npm run build`（产出 `web/dist`，CodeMirror 独立懒加载 chunk）。
 - 镜像：`docker build -t scanevm-web:local .`（多阶段：node 构建前端 → rust 构建 API → debian runtime，非 root 用户，健康检查 `/api/health`）。
 - 文档：`README.md`、`docs/ops/RUNBOOK.md`、`docs/handover/UPGRADE.md`。
@@ -77,13 +79,13 @@
 ## 5. 关键文件
 
 - Rust 核心：`src/{chains,fetch,sources,proxy,diamond,rpc,trace,tx,cache,util,client,config,error}.rs`、`src/lib.rs`
-- Rust Web：`src/web/{mod,auth,handlers}.rs`、`src/bin/scanevm-api.rs`
+- Rust Web：`src/web/{mod,auth,handlers,decompile}.rs`、`src/bin/scanevm-api.rs`
 - 前端：`web/src/{App.tsx,components/*,lib/*}`、`web/vite.config.ts`
 - 部署：`Dockerfile`、`docker-compose.yml`、`.env.example`、`scripts/systemd/scanevm.service`、workspace `scripts/nginx/timeminer.conf.example` 的 `scanevm.timeminer.cc` 块
 
 ## 6. 已知边界
 
 - 依赖第三方公开接口与公共 RPC 可用性/限流；Etherscan key 可选，配了提高覆盖与日志回溯能力。
-- 未验证合约只提供服务端 evmole 分析（选择器/参数/存储/代理提示）；暂不做 true decompiler 反编译（官网是浏览器端 WASM）。
+- 未验证合约提供服务端反编译（evmole CFG + 符号执行启发式输出 Solidity 伪代码，仅供阅读参考，不保证完全准确）与 evmole 分析；未做浏览器端 WASM 反编译。
 - wsid 回查缓存是单进程内存；若未来多副本部署需换共享缓存（Redis）。
 - 前端 `web/dist` 需要预先构建；未构建时容器/服务会返回提示页。
