@@ -11,7 +11,6 @@
 //!   ETHERSCAN_API_KEYS       可选的 Etherscan key 池（提高 provider 覆盖）
 
 pub mod auth;
-pub mod decompile;
 pub mod handlers;
 
 use std::collections::HashMap;
@@ -22,7 +21,7 @@ use std::time::Instant;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -34,10 +33,19 @@ pub struct WsCacheEntry {
     pub pv: Option<i64>,
 }
 
+/// 4byte 单条签名缓存（按 `kind|selector` 键控，有界 TTL）。
+#[derive(Clone, Debug)]
+pub struct LookupCacheEntry {
+    pub expires: Instant,
+    pub names: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// 仅用于回调工作台内部 session-validate 的短超时 client。
     pub http: reqwest::Client,
+    /// 上游公开服务（4byte 签名库等）使用的独立 client，超时长于内部回查。
+    pub upstream: reqwest::Client,
     pub static_dir: PathBuf,
     pub workspace_url: String,
     pub workspace_internal_url: String,
@@ -51,6 +59,10 @@ pub struct AppState {
     pub refresh_gate: Arc<Mutex<HashMap<String, Instant>>>,
     /// 限制并发扫描，避免一个页面打开大量合约时打满上游与内存。
     pub scan_sem: Arc<Semaphore>,
+    /// 4byte 签名查询的单条缓存（有界，6h TTL；不缓存未命中）。
+    pub lookup_cache: Arc<Mutex<HashMap<String, LookupCacheEntry>>>,
+    /// 限制并发 4byte 查询，避免把上游打到限流/封 IP。
+    pub lookup_sem: Arc<Semaphore>,
 }
 
 fn env_trim(key: &str) -> Option<String> {
@@ -101,9 +113,18 @@ pub fn build_state() -> Result<AppState, String> {
         .user_agent(concat!("scanevm-api/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
+    let upstream = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(8))
+        // 上游接口固定 https，不允许 30x（防被跳转到内网/其它主机）
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("scanevm-api/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("上游 HTTP client 初始化失败: {e}"))?;
 
     Ok(AppState {
         http,
+        upstream,
         static_dir,
         workspace_url,
         workspace_internal_url,
@@ -115,6 +136,8 @@ pub fn build_state() -> Result<AppState, String> {
         consumed_jti: Arc::new(Mutex::new(HashMap::new())),
         refresh_gate: Arc::new(Mutex::new(HashMap::new())),
         scan_sem: Arc::new(Semaphore::new(8)),
+        lookup_cache: Arc::new(Mutex::new(HashMap::new())),
+        lookup_sem: Arc::new(Semaphore::new(4)),
     })
 }
 
@@ -139,12 +162,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/contracts/:chain/:address/analysis",
             get(handlers::v1_analysis_get),
         )
+        // 4byte 签名查询代理（只读，后端校验/缓存，前端不直连外部域名）
+        .route("/api/v1/lookup", post(handlers::v1_lookup))
+        // 批量读存储槽默认值（slot reader state override，失败回退 getStorageAt）
         .route(
-            "/api/v1/contracts/:chain/:address/decompile",
-            get(handlers::v1_decompile),
+            "/api/v1/contracts/:chain/:address/storage-values",
+            post(handlers::v1_storage_values),
         )
         .fallback(handlers::spa_handler)
-        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::gate,
@@ -214,6 +240,7 @@ pub(crate) fn build_state_for_tests() -> AppState {
     let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     AppState {
         http: reqwest::Client::new(),
+        upstream: reqwest::Client::new(),
         static_dir: PathBuf::from("web/dist"),
         workspace_url: "https://workspace.timeminer.cc".into(),
         workspace_internal_url: "http://127.0.0.1:3300".into(),
@@ -225,5 +252,7 @@ pub(crate) fn build_state_for_tests() -> AppState {
         consumed_jti: Arc::new(Mutex::new(HashMap::new())),
         refresh_gate: Arc::new(Mutex::new(HashMap::new())),
         scan_sem: Arc::new(Semaphore::new(2)),
+        lookup_cache: Arc::new(Mutex::new(HashMap::new())),
+        lookup_sem: Arc::new(Semaphore::new(2)),
     }
 }

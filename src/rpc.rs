@@ -46,6 +46,21 @@ pub struct Logs {
     pub truncated: bool,
 }
 
+/// Storage words read in one go, with the block and endpoint that answered.
+pub struct StorageRead {
+    pub block: u64,
+    pub host: String,
+    /// `eth_call` (state override slot reader) or `eth_getStorageAt batch`.
+    pub how: &'static str,
+    /// One `0x`-prefixed 32-byte word per requested slot, same order.
+    pub words: Vec<String>,
+}
+
+/// Tiny runtime code injected as a state override: reads every 32-byte word of
+/// calldata as a storage slot and returns `block.number` followed by the words.
+pub const SLOT_READER: &str =
+    "0x4360005260005b80361115601c5780355481602001526020016006565b602036016000f3";
+
 pub struct Reader<'a> {
     http: reqwest::Client,
     chain: ChainInfo,
@@ -225,6 +240,170 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| bad_answer("eth_call"))
     }
 
+    /// Read many storage slots at the latest block. Prefers one `eth_call`
+    /// with a state override that swaps the code for a slot-reading loop
+    /// (returns `block.number` + one word per slot), falling back to a batched
+    /// `eth_getStorageAt` on endpoints that refuse state overrides.
+    pub async fn storage_values(&self, address: &str, slots: &[String]) -> Result<StorageRead> {
+        if slots.is_empty() {
+            return Ok(StorageRead {
+                block: 0,
+                host: String::new(),
+                how: "eth_call",
+                words: Vec::new(),
+            });
+        }
+        let mut last = format!("no public RPC listed for {}", self.chain.label());
+
+        // 1) eth_call with state override slot reader.
+        // 统一把槽位补成 64 位 hex，避免短槽位/大小写导致 calldata 错位。
+        let mut normalized: Vec<String> = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let h = slot.trim().trim_start_matches("0x").to_ascii_lowercase();
+            if h.is_empty() || h.len() > 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(ScanevmError::ApiError(format!("invalid storage slot '{slot}'")));
+            }
+            normalized.push(format!("{h:0>64}"));
+        }
+        let mut data = String::with_capacity(normalized.len() * 64);
+        for slot in &normalized {
+            data.push_str(slot);
+        }
+        let body = rpc_body(
+            "eth_call",
+            json!([
+                { "to": address, "data": format!("0x{data}") },
+                "latest",
+                { address: { "code": SLOT_READER } }
+            ]),
+        );
+        for url in &self.endpoints {
+            match self.post_json(url, &body, Some(Duration::from_secs(10))).await {
+                Ok(v) => match v.get("result").and_then(|r| r.as_str()) {
+                    Some(hex) => match decode_slot_reader_result(hex, slots.len()) {
+                        Some((block, words)) => {
+                            return Ok(StorageRead {
+                                block,
+                                host: host(url).to_string(),
+                                how: "eth_call",
+                                words: words.into_iter().map(|w| format!("0x{w}")).collect(),
+                            });
+                        }
+                        None => {
+                            last = format!("{}: eth_call: unexpected slot reader answer", host(url))
+                        }
+                    },
+                    None => {
+                        let msg = v["error"]["message"].as_str().unwrap_or("unknown error");
+                        last = format!("{}: eth_call: {msg}", host(url));
+                    }
+                },
+                Err(m) => last = m,
+            }
+        }
+
+        // 2) Fallback: one eth_blockNumber, then eth_getStorageAt in batches of 50
+        // (many public nodes cap batch size). Any per-item error/missing id/oversize
+        // answer fails this endpoint and moves on to the next one.
+        const STORAGE_BATCH: usize = 50;
+        for url in &self.endpoints {
+            let block_resp = match self
+                .post_json(
+                    url,
+                    &rpc_body("eth_blockNumber", json!([])),
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(m) => {
+                    last = m;
+                    continue;
+                }
+            };
+            let block = block_resp
+                .get("result")
+                .and_then(|r| r.as_str())
+                .and_then(|h| h.strip_prefix("0x"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok());
+            let Some(block) = block else {
+                last = format!("{}: eth_blockNumber: unexpected answer", host(url));
+                continue;
+            };
+
+            let mut words: Vec<String> = Vec::with_capacity(normalized.len());
+            let mut ok = true;
+            for chunk in normalized.chunks(STORAGE_BATCH) {
+                let mut batch: Vec<Value> = Vec::with_capacity(chunk.len());
+                for (i, slot) in chunk.iter().enumerate() {
+                    let mut item = rpc_body("eth_getStorageAt", json!([address, slot, "latest"]));
+                    item["id"] = json!(i + 1);
+                    batch.push(item);
+                }
+                match self
+                    .post_json(url, &Value::Array(batch), Some(Duration::from_secs(15)))
+                    .await
+                {
+                    Ok(Value::Array(items)) => {
+                        let mut chunk_words: Vec<Option<String>> = vec![None; chunk.len()];
+                        let mut has_error = false;
+                        for item in &items {
+                            if item.get("error").is_some() {
+                                has_error = true;
+                                break;
+                            }
+                            let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+                                continue;
+                            };
+                            if id == 0 || id as usize > chunk.len() {
+                                continue;
+                            }
+                            let Some(w) = item
+                                .get("result")
+                                .and_then(|r| r.as_str())
+                                .and_then(|s| s.strip_prefix("0x"))
+                            else {
+                                continue;
+                            };
+                            if w.len() <= 64 && w.chars().all(|c| c.is_ascii_hexdigit()) {
+                                chunk_words[id as usize - 1] =
+                                    Some(format!("0x{:0>64}", w.to_ascii_lowercase()));
+                            }
+                        }
+                        if has_error || chunk_words.iter().any(|w| w.is_none()) {
+                            ok = false;
+                            last = format!(
+                                "{}: eth_getStorageAt batch: unexpected answer",
+                                host(url)
+                            );
+                            break;
+                        }
+                        words.extend(chunk_words.into_iter().map(|w| w.unwrap_or_default()));
+                    }
+                    Ok(_) => {
+                        ok = false;
+                        last = format!("{}: eth_getStorageAt batch: unexpected answer", host(url));
+                        break;
+                    }
+                    Err(m) => {
+                        ok = false;
+                        last = m;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Ok(StorageRead {
+                    block,
+                    host: host(url).to_string(),
+                    how: "eth_getStorageAt batch",
+                    words,
+                });
+            }
+        }
+        Err(ScanevmError::Network(last))
+    }
+
     /// Every log `address` emitted with `topic0`, oldest first.
     pub async fn logs(&self, address: &str, topic0: &str) -> Result<Logs> {
         let mut errors = Vec::new();
@@ -299,6 +478,32 @@ impl<'a> Reader<'a> {
         Err(ScanevmError::Network(last))
     }
 
+    /// POST JSON and return the parsed body (object or batch array), with
+    /// errors reduced to the host name.
+    async fn post_json(
+        &self,
+        url: &str,
+        body: &Value,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<Value, String> {
+        let host = host(url);
+        let mut req = self.http.post(url).json(body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("{host}: {}", bare(&ScanevmError::from_http(e))))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("{host}: {}", bare(&ScanevmError::from_http(e))))?;
+        serde_json::from_str::<Value>(&text)
+            .map_err(|_| format!("{host}: HTTP {} (not JSON-RPC)", status.as_u16()))
+    }
+
     /// POST one JSON-RPC request to one endpoint.
     async fn post(&self, url: &str, body: &Value, timeout: Option<Duration>) -> Reply {
         let host = host(url);
@@ -337,6 +542,22 @@ impl<'a> Reader<'a> {
 
 fn rpc_body(method: &str, params: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+}
+
+/// Decode the slot reader's return value: `block.number` followed by one
+/// 32-byte storage word per requested slot. Returns `None` on any length or
+/// hex problem.
+fn decode_slot_reader_result(hex: &str, slots: usize) -> Option<(u64, Vec<String>)> {
+    let h = hex.trim().trim_start_matches("0x").to_ascii_lowercase();
+    if h.len() != 64 * (slots + 1) || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let block_word = &h[..64];
+    let block = u64::from_str_radix(block_word.trim_start_matches('0'), 16).unwrap_or(0);
+    let words = (0..slots)
+        .map(|i| h[64 * (i + 1)..64 * (i + 2)].to_string())
+        .collect();
+    Some((block, words))
 }
 
 /// Whether Etherscan's API covers this chain (listed with it, or not in the
@@ -446,6 +667,19 @@ mod tests {
     use crate::chains::resolve_chain;
 
     #[test]
+    fn slot_reader_result_decodes_block_and_words() {
+        let word = "0".repeat(63) + "5";
+        let other = "f".repeat(64);
+        let hex = format!("0x{word}{other}{word}");
+        let (block, words) = decode_slot_reader_result(&hex, 2).unwrap();
+        assert_eq!(block, 5);
+        assert_eq!(words, vec![other.clone(), word.clone()]);
+        assert!(decode_slot_reader_result(&hex, 3).is_none());
+        assert!(decode_slot_reader_result("0xzz", 1).is_none());
+        assert!(decode_slot_reader_result(&format!("0x{}", "0".repeat(64)), 1).is_none());
+    }
+
+    #[test]
     fn hex_helpers() {
         assert_eq!(from_hex("0x"), Some(vec![]));
         assert_eq!(from_hex("0x00ff"), Some(vec![0, 255]));
@@ -537,6 +771,20 @@ mod tests {
                 .ends_with("43506849d7c04f9138d1a2050bbf3a0c054402dd"),
             "{w}"
         );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn storage_values_via_slot_reader_over_public_rpc() {
+        let reader = Reader::new(resolve_chain("bsc").unwrap(), None, true);
+        let token = "0x7e3bb711b8bd5c1175c58f932287f620c8263cb0";
+        let slots: Vec<String> = (0..4u64).map(|i| format!("0x{i:064x}")).collect();
+        let read = reader.storage_values(token, &slots).await.unwrap();
+        assert_eq!(read.words.len(), 4);
+        assert_eq!(read.how, "eth_call");
+        assert!(read.block > 0);
+        // slot 0 是 mapping（默认 0）；slot 2 是 _defaultAddress = 0x…dead
+        assert!(read.words[2].ends_with("dead"), "{}", read.words[2]);
     }
 
     #[tokio::test]

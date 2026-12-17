@@ -41,7 +41,8 @@
 | `GET /api/v1/contracts/:chain/:address/bundle` | 已验证源码多文件与 metadata（未验证返回错误） | 同上 |
 | `GET /api/v1/contracts/:chain/:address/abi` | 合约 ABI | 同上 |
 | `GET /api/v1/contracts/:chain/:address/analysis` | evmole 0.10.2 服务端字节码分析（函数选择器/参数/可变性/存储槽/metadata/proxy）；结果按 codehash 缓存 | 同上 |
-| `GET /api/v1/contracts/:chain/:address/decompile` | 未验证合约服务端反编译（evmole CFG + 栈式符号执行 + 4byte 函数名解析），输出 Solidity 伪代码 `solidity`、函数/块计数；按 codehash 缓存、60s 刷新冷却 | 同上 |
+| `POST /api/v1/lookup` | 4byte 签名查询代理：`{kind:"function"|"event", values:[selector|topic]}` → `{names:{hex:[sig...]}}`；后端校验（4B/32B hex、≤50 个）、白名单过滤签名、结果缓存 6h | 同上 |
+| `POST /api/v1/contracts/:chain/:address/storage-values` | 批量读存储槽值：`{slots:[0x...]}` → 一次 `eth_call` state override（slot-reader 合约）返回 `block + words`，失败回退批量 `eth_getStorageAt`（≤256 槽） | 同上 |
 | `GET /api/v1/tx/:chain/:hash` | 交易调用序合约列表（trace → Blockscout / 公共 RPC → receipt 回退，`incomplete` 标记） | 同上 |
 | `GET /`、静态资源 | Vite 构建的 SPA（`web/dist`）；HTML 受会话门禁，`/assets/*` 公开长缓存 | 页面会话 |
 | 门禁 | `/api/*` 必须有效会话 + `scanevm.core.view`；页面未登录 302 工作台 `/login?return_to=...`；`?_ws=` 落地换票并 302 去 query | `resolve_session`（30s wsid 回查、fail-closed） |
@@ -54,9 +55,9 @@
 
 | 模块 | 能力 |
 |---|---|
-| 搜索栏 | 链选择（主网/测试网）、地址/交易哈希/浏览器链接解析；解析失败错误提示 |
-| 首页 | 介绍、示例入口（USDC 代理 / Uniswap 交易 / Base 未验证合约）、最近记录（localStorage） |
-| 合约视图 | 元信息（名称/编译器/许可证/大小/代理类型/状态）、源码文件树（按目录分组 + 筛选）、CodeMirror 语法高亮（Solidity/Vyper/JSON）、复制/搜索、代理实现与 facets 导航、未验证合约 Decompiled.sol 反编译视图 + 字节码 + evmole 分析表 |
+| 搜索栏 | 胶囊搜索框（自建链下拉 主网/测试网 + 搜索 + 清除 + busy）、地址/交易哈希/浏览器链接解析；解析失败错误提示 |
+| 首页 | 源站风格欢迎页：标题、示例入口（USDC 代理 / Uniswap 交易 / Base 未验证合约）、Recent、What scan does |
+| 合约视图 | 源站风格 macOS shell（52px 工具栏、可拖拽侧栏 + Recent、多标签栏、22px 状态栏）、源码文件树（按目录分组 + 筛选）、CodeMirror 语法高亮（GitHub Primer 配色，Solidity/Vyper/JSON）、代码区常驻「复制全部」/「搜索」+ 可聚焦只读选区（⌘A/⌘C）、代理实现与 facets 导航、未验证合约 `Decompiled.sol`（两轮 4byte、存储默认值）+ `bytecode.asm` |
 | 链选择器 | 自建下拉（分组主网/测试网、搜索链名/别名/chain id、键盘 ↑↓/Home/End/Enter/Escape、Portal 定位与上下翻转、选中态） |
 | 交易视图 | 交易概览（block/status/source/frames）、调用序合约表（名称/源码状态按需补全，限并发 3）、跳转合约、incomplete/notes 提示 |
 | 统一退出/徽标 | 右上角工作台身份（workspaceUrl 来自 `/api/auth/me`）与「退出」链接跳工作台 `/logout`；登录失效提示 |
@@ -71,7 +72,7 @@
 
 ## 4. 构建与测试
 
-- Rust：`cargo build --release`（CLI + API，Rust >= 1.90 因 evmole 0.10.2）；`cargo test`（100 通过 / 6 ignored，含 web auth/handlers/decompile 单元测试）。
+- Rust：`cargo build --release`（CLI + API，Rust >= 1.100 因 evmole 0.10.2）；`cargo test`（98 通过 / 6 ignored，含 web auth/handlers/rpc 单元测试与 slot-reader 网络测试）。
 - 前端：`cd web && npm ci && npm run build`（产出 `web/dist`，CodeMirror 独立懒加载 chunk）。
 - 镜像：`docker build -t scanevm-web:local .`（多阶段：node 构建前端 → rust 构建 API → debian runtime，非 root 用户，健康检查 `/api/health`）。
 - 文档：`README.md`、`docs/ops/RUNBOOK.md`、`docs/handover/UPGRADE.md`。
@@ -79,13 +80,18 @@
 ## 5. 关键文件
 
 - Rust 核心：`src/{chains,fetch,sources,proxy,diamond,rpc,trace,tx,cache,util,client,config,error}.rs`、`src/lib.rs`
-- Rust Web：`src/web/{mod,auth,handlers,decompile}.rs`、`src/bin/scanevm-api.rs`
+- Rust Web：`src/web/{mod,auth,handlers}.rs`、`src/bin/scanevm-api.rs`
+- 反编译资源：`web/public/{decompile-worker.js,bytecode-worker.js,evmole.wasm}`；前端管线 `web/src/lib/{decompile,decompile-format}.ts`
 - 前端：`web/src/{App.tsx,components/*,lib/*}`、`web/vite.config.ts`
 - 部署：`Dockerfile`、`docker-compose.yml`、`.env.example`、`scripts/systemd/scanevm.service`、workspace `scripts/nginx/timeminer.conf.example` 的 `scanevm.timeminer.cc` 块
 
 ## 6. 已知边界
 
 - 依赖第三方公开接口与公共 RPC 可用性/限流；Etherscan key 可选，配了提高覆盖与日志回溯能力。
-- 未验证合约提供服务端反编译（evmole CFG + 符号执行启发式输出 Solidity 伪代码，仅供阅读参考，不保证完全准确）与 evmole 分析；未做浏览器端 WASM 反编译。
+- 未验证合约在浏览器端用 evmole.wasm + 数据流反编译 worker 输出 `Decompiled.sol` 与 `bytecode.asm`（含存储默认值/读写关系/函数事件错误名，仅供阅读参考）；仍保留服务端 `/analysis` 接口。
 - wsid 回查缓存是单进程内存；若未来多副本部署需换共享缓存（Redis）。
+- 未验证合约反编译在前端执行：`web/public/{decompile-worker.js,bytecode-worker.js,evmole.wasm}`（取自公开站点 scanevm.dev，用户选定方案 A 复用；公开 GitHub 仓库 MIT 但不含 Web 资产），4byte 名称经后端 `/api/v1/lookup` 代理，存储默认值经 `/storage-values`；旧的服务端 `/decompile` 接口已移除。
+  - 资产 SHA-256：`decompile-worker.js 92cb74ee91627975eb073e435c4c86ceeb6c9cbea8624a7ae0eb1ecb7754d93e`、`bytecode-worker.js 571b4e89de0eaa61dedb4e9d3fcd7debac284a6533df5229707fa0a4d4ab82dc`、`evmole.wasm ac75b5ca1e54cd8fc2c3dca0e5e246b45809cb17bdb5ad715ad5856d6c6181c1`；静态审计：两脚本仅各有 1 处 `fetch`（加载同源 `evmole.wasm`），无 `XMLHttpRequest`/`WebSocket`/`importScripts`/`eval`/`new Function`。
+  - Worker 脚本响应单独下发严格 CSP：`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`；HTML 页面 CSP 为 `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; ...`。
+  - `lookup` 按单条 `kind|selector` 内存缓存（上限 4096、6h TTL、只缓存命中）+ 并发信号量 4 + 上游禁重定向 + 响应体上限 2MB；`storage-values` 上限 256 槽（与前端 `storageSlotsToRead` 一致），回退 `eth_getStorageAt` 按 50 条分批且逐项校验 id/error。
 - 前端 `web/dist` 需要预先构建；未构建时容器/服务会返回提示页。

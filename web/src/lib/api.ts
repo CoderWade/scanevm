@@ -1,11 +1,11 @@
 import type {
-  AnalysisResponse,
   BundleResponse,
   ChainInfo,
   CodeResponse,
   ContractResponse,
-  DecompileResponse,
+  LookupResponse,
   MeResponse,
+  StorageValuesResponse,
   TxTrace,
 } from "./types";
 
@@ -35,6 +35,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...init,
     });
   } catch (e) {
+    if ((e as Error).name === "AbortError") throw e;
     throw new ApiError(0, `网络请求失败：${(e as Error).message}`);
   }
   if (res.status === 401) {
@@ -94,15 +95,29 @@ export const api = {
       `/api/v1/contracts/${encodeURIComponent(String(chain))}/${encodeURIComponent(address)}/code`,
       sig(signal)
     ),
-  analysis: (chain: number | string, address: string, refresh = false, signal?: AbortSignal) =>
-    request<AnalysisResponse>(
-      `/api/v1/contracts/${encodeURIComponent(String(chain))}/${encodeURIComponent(address)}/analysis${refresh ? "?refresh=1" : ""}`,
-      sig(signal)
-    ),
-  decompile: (chain: number | string, address: string, refresh = false, signal?: AbortSignal) =>
-    request<DecompileResponse>(
-      `/api/v1/contracts/${encodeURIComponent(String(chain))}/${encodeURIComponent(address)}/decompile${refresh ? "?refresh=1" : ""}`,
-      sig(signal)
+  /** 4byte 签名查询（走后端代理，避免前端直连外部域名）。 */
+  lookup: (kind: "function" | "event", values: string[], signal?: AbortSignal) =>
+    request<LookupResponse>("/api/v1/lookup", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind, values }),
+      ...sig(signal),
+    }),
+  /** 批量读存储槽默认值（eth_call state override slot reader，失败回退 getStorageAt）。 */
+  storageValues: (
+    chain: number | string,
+    address: string,
+    slots: string[],
+    signal?: AbortSignal
+  ) =>
+    request<StorageValuesResponse>(
+      `/api/v1/contracts/${encodeURIComponent(String(chain))}/${encodeURIComponent(address)}/storage-values`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ slots }),
+        ...sig(signal),
+      }
     ),
   tx: (chain: number | string, hash: string, signal?: AbortSignal) =>
     request<TxTrace>(

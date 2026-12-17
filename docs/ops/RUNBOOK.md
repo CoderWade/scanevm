@@ -83,7 +83,8 @@ sudo nginx -t && sudo systemctl reload nginx
 curl -s https://scanevm.timeminer.cc/api/health                       # 200 {"ok":true,"service":"scanevm"}
 curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' https://scanevm.timeminer.cc/   # 302 工作台登录页
 curl -s -o /dev/null -w '%{http_code}\n' https://scanevm.timeminer.cc/api/v1/chains     # 401
-# 反编译接口（需会话）：GET /api/v1/contracts/56/<addr>/decompile → {solidity, functions, blocks}
+# 4byte/存储接口（需会话）：POST /api/v1/lookup、POST /api/v1/contracts/56/<addr>/storage-values
+# 未验证合约反编译在浏览器端执行（/decompile-worker.js + /evmole.wasm，HTML 部署后应匿名可取得 200）
 # 已登录浏览器/会话：
 #   工作台 → 应用卡片 scanevm → scanevm.timeminer.cc/?_ws=... → 302 去 query → 页面 200
 #   /api/auth/me 返回 user/perms/workspaceUrl；退出链接跳 https://workspace.timeminer.cc/logout

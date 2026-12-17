@@ -158,8 +158,8 @@ export function ChainSelect({
   }
 
   const groups: Array<{ label: string; items: ChainInfo[] }> = [
-    { label: "主网", items: filtered.mainnets },
-    { label: "测试网", items: filtered.testnets },
+    { label: "Mainnets", items: filtered.mainnets },
+    { label: "Testnets", items: filtered.testnets },
   ];
   let runningIndex = -1;
 
@@ -179,7 +179,6 @@ export function ChainSelect({
         title="默认链（裸地址使用）"
         disabled={disabled}
       >
-        <span className="chain-dd-dot" aria-hidden="true" />
         <span className="chain-dd-label">{selected?.title || "选择链"}</span>
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" className={open ? "is-open" : ""}>
           <path d="M1 3.5 5 7.5 9 3.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
@@ -194,7 +193,7 @@ export function ChainSelect({
             id={`${id}-list`}
             className="chain-dd-pop"
             role="listbox"
-            aria-label="选择链"
+            aria-label="Select chain"
             tabIndex={-1}
             style={{
               left: pos.left,
@@ -213,14 +212,14 @@ export function ChainSelect({
                   setQuery(e.target.value);
                   setActive(0);
                 }}
-                placeholder="搜索链名 / chain id / 别名…"
+                placeholder="Search chain / chain id / alias…"
                 aria-label="搜索链"
                 spellCheck={false}
                 autoComplete="off"
               />
             </div>
             <div className="chain-dd-scroll">
-              {flat.length === 0 && <div className="chain-dd-empty">没有匹配的链</div>}
+              {flat.length === 0 && <div className="chain-dd-empty">No matching chain</div>}
               {groups.map((g) =>
                 g.items.length === 0 ? null : (
                   <div key={g.label} className="chain-dd-group" role="group" aria-label={g.label}>

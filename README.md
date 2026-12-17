@@ -22,7 +22,8 @@ This repository also builds a self-hosted web app on top of the same core librar
   unified logout, and static SPA hosting.
 - **`web/`** (Vite + React + TypeScript + CodeMirror 6): contract source viewer with
   file tree, tabs, search, proxy/facet navigation, transaction call-chain view,
-  unverified bytecode view + evmole analysis, recent history, shareable hash links,
+  unverified `Decompiled.sol` (dataflow decompiler in a browser worker) + `bytecode.asm`,
+  evmole analysis, recent history, shareable hash links,
   light/dark theme and mobile drawer layout.
 
 Local quick start:

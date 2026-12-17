@@ -489,6 +489,7 @@ mod tests {
     fn test_state() -> super::super::AppState {
         super::super::AppState {
             http: reqwest::Client::new(),
+            upstream: reqwest::Client::new(),
             static_dir: std::path::PathBuf::from("web/dist"),
             workspace_url: "https://workspace.timeminer.cc".into(),
             workspace_internal_url: "http://127.0.0.1:3300".into(),
@@ -500,6 +501,8 @@ mod tests {
             consumed_jti: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             refresh_gate: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             scan_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            lookup_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            lookup_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 

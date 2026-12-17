@@ -177,10 +177,11 @@ cargo install --git https://github.com/CoderWade/scanevm
 
 - **Rust 库化**：`src/lib.rs` 暴露原有核心模块；新增 `src/bin/scanevm-api.rs` + `src/web/{mod,auth,handlers}.rs`（axum 0.7）。
   - 与工作台 R39 SSO 约定对齐：`_ws` 验签（aud=scanevm）/ jti 一次性 / `scanevm_session` 派生密钥 cookie / `wsid` 30s 回查 / 统一登出票据（typ=logout, wsid 绑定）/ 安全 next 校验。
-  - `/api/v1/*`：chains、target（地址/交易/链接解析）、contract 聚合（root+resolution+implementations）、code、bundle、abi、analysis（evmole 0.10.2 服务端分析 + codehash 缓存）、tx（trace）。
+  - `/api/v1/*`：chains、target（地址/交易/链接解析）、contract 聚合（root+resolution+implementations）、code、bundle、abi、analysis（evmole 0.10.2 服务端分析 + codehash 缓存）、lookup（4byte 代理）、storage-values（slot reader state override）、tx（trace）。
   - 静态 SPA 托管（`SCANEVM_STATIC_DIR`），HTML 门禁 + `/assets/*` 公开长缓存 + CSP 安全头；`SCANEVM_CACHE_DIR` 可覆盖缓存目录。
 - **前端**：`web/`（Vite 7 + React 19 + TS + CodeMirror 6）：合约文件树/高亮/复制/搜索、代理与 facets 导航、交易调用链、未验证合约字节码+evmole 分析、统一退出徽标、亮暗主题、移动端侧栏抽屉、hash 分享。
 - **工作台接入**：`applications.scanevm` 改为 managed/`https://scanevm.timeminer.cc`/`scanevm.core.view`；所有角色默认授予该只读键（`ROLE_APP_ACCESS` 加 scanevm）；迁移 `0013_r39_scanevm_web.sql` 幂等更新存量库；`/go/scanevm` 签发 SSO、`/logout` 链加入 scanevm、注册表/ i18n / dev-all / nginx 模板更新。
 - **验证**：Rust 95 测试通过；前端 typecheck/build 通过；容器冒烟通过；workspace 158 测试与 build 通过；上线后按 RUNBOOK §4 做端到端验证。
-- **未做**：浏览器端反编译（留给 evmole 分析）；多副本共享 wsid 缓存（当前单实例内存）。
+- **未验证合约反编译**：前端 `decompile-worker.js` + `evmole.wasm`（与 scanevm.dev 同款引擎）生成 `Decompiled.sol` / `bytecode.asm`，4byte 名称与存储默认值由后端代理。
+- **未做**：多副本共享 wsid 缓存（当前单实例内存）。
 

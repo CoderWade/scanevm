@@ -93,39 +93,6 @@ export interface CodeResponse {
   code: string;
 }
 
-export interface EvmoleFunction {
-  selector: string;
-  bytecodeOffset: number;
-  dispatch: string;
-  arguments?: string;
-  stateMutability?: string;
-}
-
-export interface EvmoleStorage {
-  slot: string;
-  offset: number;
-  type: string;
-  reads?: string[];
-  writes?: string[];
-}
-
-export interface AnalysisResponse {
-  chain_id: number;
-  address: string;
-  codehash?: string;
-  reading?: {
-    evmole?: string;
-    info?: {
-      functions?: EvmoleFunction[];
-      storage?: EvmoleStorage[];
-      transientStorage?: EvmoleStorage[];
-      proxy?: unknown[];
-      metadata?: unknown;
-    };
-  };
-  kept_at?: string;
-}
-
 export interface TxTrace {
   hash: string;
   block?: number | null;
@@ -147,13 +114,16 @@ export interface MeResponse {
   workspaceUrl?: string;
 }
 
-export interface DecompileResponse {
+export interface LookupResponse {
+  kind: "function" | "event";
+  names: Record<string, string[]>;
+}
+
+export interface StorageValuesResponse {
   chain_id: number;
   address: string;
-  codehash?: string;
-  solidity: string;
-  functions: number;
-  blocks: number;
-  notes?: string[];
-  kept_at?: string;
+  block: number;
+  host: string;
+  how: string;
+  words: Record<string, string>;
 }

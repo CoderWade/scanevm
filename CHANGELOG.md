@@ -9,11 +9,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - **Self-hosted web app** (`scanevm-api` + `web/`): workspace SSO protected contract
   source reader with `/api/v1/*` HTTP API (chains, target, contract, code, bundle, abi,
-  analysis, decompile, tx), evmole bytecode analysis, server-side heuristic Solidity
-  decompiler for unverified contracts, unified logout (`wsid`-bound tickets), static
-  SPA hosting, Docker multi-stage image and systemd unit.
-- Custom chain selector dropdown in the web UI (grouped, searchable, keyboard-accessible)
-  and `Decompiled.sol` view for unverified contracts.
+  analysis, lookup, storage-values, tx), evmole bytecode analysis, browser-side dataflow
+  decompiler for unverified contracts (`Decompiled.sol` + `bytecode.asm`, same engine as
+  scanevm.dev) with storage defaults, unified logout (`wsid`-bound tickets), static SPA
+  hosting, Docker multi-stage image and systemd unit.
+- macOS-style web UI matching scanevm.dev (toolbar, resizable sidebar + Recent, tab bar,
+  status bar, welcome page, GitHub Primer code colours), custom chain selector dropdown,
+  code-area one-click copy / select-all copy, and `Decompiled.sol` / `bytecode.asm` views
+  for unverified contracts.
 - `scanevm` is now a Rust library (`src/lib.rs`) shared by the CLI and the API binary.
 - `SCANEVM_CACHE_DIR` environment override for the cache directory.
 

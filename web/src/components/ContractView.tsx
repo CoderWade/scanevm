@@ -1,18 +1,23 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
 import type {
-  AnalysisResponse,
   BundleResponse,
   ChainInfo,
   CodeResponse,
   ContractResponse,
-  DecompileResponse,
   SourceReport,
 } from "../lib/types";
-import { formatAgo, formatBytes, pushRecent, shortAddress } from "../lib/format";
-import { FileTree, type TreeSection } from "./FileTree";
-import { AnalysisPanel } from "./AnalysisPanel";
-import { contractHash } from "../lib/hash";
+import { formatBytes, pushRecent, shortAddress } from "../lib/format";
+import { FileTree, SidebarRecent, type TreeSection } from "./FileTree";
+import {
+  decompileContract,
+  getCachedArtifacts,
+  type DecompileArtifacts,
+} from "../lib/decompile";
+import type { CursorPos } from "./CodeMirror";
+import { StatusBar, TabBar } from "./WorkspaceChrome";
+import type { WorkspaceTab } from "../lib/tabs";
+import type { RecentEntry } from "../lib/format";
 
 const CodeViewer = lazy(() => import("./CodeMirror"));
 
@@ -33,64 +38,63 @@ function languageForPath(path: string, fallback?: string): string {
   return fallback || "plain";
 }
 
-function chunkBytecode(code: string): string {
-  if (!code) return "";
-  const body = code.replace(/^0x/, "");
-  const lines: string[] = [];
-  for (let i = 0; i < body.length; i += 64) {
-    lines.push(body.slice(i, i + 64));
-  }
-  return lines.join("\n");
-}
-
 function explorerUrl(chain: ChainInfo | undefined, kind: "address" | "tx", value: string): string | null {
   if (!chain?.explorer) return null;
   const base = chain.explorer.replace(/\/$/, "");
   return `${base}/${kind}/${value}`;
 }
 
-function providerLabel(r: SourceReport): string {
-  if (r.source) {
-    return `${r.source.meta.provider} (${r.source.meta.match})`;
-  }
-  if (r.status === "not_verified") return "未验证";
-  if (r.status === "no_code") return "无合约代码";
-  if (r.status === "error") return `错误：${r.error?.kind || "未知"}`;
-  return r.status;
-}
+const DECOMPILED_FILE = "Decompiled.sol";
+const ASM_FILE = "bytecode.asm";
 
 export function ContractView({
   chainParam,
   addressParam,
   chains,
   dark,
+  tabs,
+  activeTabKey,
+  onSelectTab,
+  onCloseTab,
+  onUpdateTab,
+  recent,
+  onOpenRecent,
   onOpenContract,
-  onOpenTx,
   onAuthLost,
 }: {
   chainParam: string;
   addressParam: string;
   chains: ChainInfo[];
   dark: boolean;
+  tabs: WorkspaceTab[];
+  activeTabKey: string;
+  onSelectTab: (key: string) => void;
+  onCloseTab: (key: string) => void;
+  onUpdateTab: (key: string, patch: Partial<WorkspaceTab>) => void;
+  recent: RecentEntry[];
+  onOpenRecent: (entry: RecentEntry) => void;
   onOpenContract: (chain: string, address: string) => void;
-  onOpenTx: (chain: string, hash: string) => void;
   onAuthLost: () => void;
 }) {
   const [data, setData] = useState<ContractResponse | null>(null);
   const [rootBundle, setRootBundle] = useState<BundleResponse | null>(null);
   const [implBundle, setImplBundle] = useState<BundleResponse | null>(null);
   const [rootCode, setRootCode] = useState<CodeResponse | null>(null);
-  const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
-  const [decompile, setDecompile] = useState<DecompileResponse | null>(null);
+  const [artifacts, setArtifacts] = useState<DecompileArtifacts | null>(null);
+  const [decompileStage, setDecompileStage] = useState<string | null>(null);
   const [decompileError, setDecompileError] = useState<string | null>(null);
-  const [decompileLoading, setDecompileLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [detailNote, setDetailNote] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>("");
   const [searchSignal, setSearchSignal] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [cursor, setCursor] = useState<CursorPos>({ line: 1, col: 1 });
+  const [sideW, setSideW] = useState(300);
   const abortRef = useRef<AbortController | null>(null);
+  const splitDragRef = useRef(false);
+  const statusTimerRef = useRef<number | null>(null);
 
   const chainNum = chainParam;
   const chainInfo = chains.find((c) => c.name === chainParam || String(c.id) === chainParam);
@@ -106,47 +110,63 @@ export function ContractView({
       const signal = controller.signal;
       setLoading(true);
       setError(null);
-      setDetailNote(null);
+      setNotice(null);
       setRootBundle(null);
       setImplBundle(null);
       setRootCode(null);
-      setAnalysis(null);
-      setDecompile(null);
+      setArtifacts(null);
+      setDecompileStage(null);
       setDecompileError(null);
-      setDecompileLoading(false);
       setData(null);
       try {
         const contract = await api.contract(chainNum, addressParam, refresh, signal);
         setData(contract);
+        onUpdateTab(activeTabKey, {
+          label: contract.root.source?.meta.name || shortAddress(contract.root.address),
+        });
 
         const rootHasSource = !!contract.root.source;
+        let contractLabel = contract.root.source?.meta.name || shortAddress(contract.root.address);
         if (rootHasSource) {
           const bundle = await api.bundle(chainNum, contract.root.address, signal);
           setRootBundle(bundle);
           const main = bundle.files.find((f) => f.main) || bundle.files[0];
           if (main) setSelectedKey(`root:${main.path}`);
         } else if (contract.root.code && contract.root.code.size > 0) {
-          // 未验证合约：取字节码、evmole 分析与服务端反编译
-          setSelectedKey("decompiled");
-          setDecompileLoading(true);
-          const [code, ana, dec] = await Promise.allSettled([
-            api.code(chainNum, contract.root.address, signal),
-            api.analysis(chainNum, contract.root.address, false, signal),
-            api.decompile(chainNum, contract.root.address, false, signal),
-          ]);
-          if (code.status === "fulfilled") setRootCode(code.value);
-          if (ana.status === "fulfilled") {
-            setAnalysis(ana.value);
-          } else if (ana.status === "rejected" && (ana.reason as Error).name !== "AbortError") {
-            setDetailNote(`字节码分析失败：${(ana.reason as Error).message}`);
-          }
-          if (dec.status === "fulfilled") {
-            setDecompile(dec.value);
+          // 未验证合约：取字节码 → 浏览器端 evmole 分析 + 数据流反编译（同 scan 站点）
+          setSelectedKey(DECOMPILED_FILE);
+          setDecompileStage("正在读取字节码…");
+          const code = await api.code(chainNum, contract.root.address, signal);
+          if (signal.aborted) return;
+          setRootCode(code);
+          setDecompileStage("正在反编译…");
+          try {
+            const cached = getCachedArtifacts(chainName, contract.root.address, code.codehash || "");
+            const result =
+              cached && !refresh
+                ? cached
+                : await decompileContract(
+                    chainName,
+                    chainTitle,
+                    contract.root.address,
+                    code.code,
+                    {
+                      chain: chainTitle,
+                      address: code.address,
+                      size: code.size,
+                      codehash: code.codehash || "",
+                    },
+                    { signal, onProgress: (s) => setDecompileStage(s) }
+                  );
+            if (signal.aborted) return;
+            setArtifacts(result);
             setDecompileError(null);
-          } else if (dec.status === "rejected" && (dec.reason as Error).name !== "AbortError") {
-            setDecompileError((dec.reason as Error).message);
+          } catch (e) {
+            if ((e as Error).name === "AbortError") return;
+            setDecompileError((e as Error).message);
+          } finally {
+            setDecompileStage(null);
           }
-          setDecompileLoading(false);
         }
 
         // 单实现代理：同时取实现的源码 bundle
@@ -167,9 +187,10 @@ export function ContractView({
               if (!rootHasSource) {
                 const main = bundle.files.find((f) => f.main) || bundle.files[0];
                 if (main) setSelectedKey(`impl:${main.path}`);
+                contractLabel = impl.source.meta.name;
               }
             } catch (e) {
-              setDetailNote(`实现合约源码加载失败：${(e as Error).message}`);
+              setNotice(`实现合约源码加载失败：${(e as Error).message}`);
             }
           }
         }
@@ -178,7 +199,7 @@ export function ContractView({
           kind: "contract",
           chain: Number(chainInfo?.id || chainParam),
           value: contract.root.address,
-          label: contract.root.source?.meta.name || undefined,
+          label: contractLabel,
           at: Date.now(),
         });
       } catch (e) {
@@ -193,30 +214,66 @@ export function ContractView({
         if (!signal.aborted) setLoading(false);
       }
     },
-    [chainNum, addressParam, chainInfo, onAuthLost]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [chainNum, addressParam, chainInfo, chainName, chainTitle, activeTabKey, onAuthLost]
   );
 
   const retryDecompile = useCallback(async () => {
-    if (!data) return;
-    const signal = abortRef.current?.signal;
-    setDecompileLoading(true);
+    if (!rootCode || !data) return;
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
     setDecompileError(null);
+    setDecompileStage("正在重新反编译…");
     try {
-      const dec = await api.decompile(chainNum, data.root.address, false, signal);
-      setDecompile(dec);
+      const result = await decompileContract(
+        chainName,
+        chainTitle,
+        data.root.address,
+        rootCode.code,
+        {
+          chain: chainTitle,
+          address: rootCode.address,
+          size: rootCode.size,
+          codehash: rootCode.codehash || "",
+        },
+        { signal: controller.signal, onProgress: (s) => setDecompileStage(s), force: true }
+      );
+      setArtifacts(result);
     } catch (e) {
       if ((e as Error).name === "AbortError") return;
       setDecompileError((e as Error).message);
     } finally {
-      setDecompileLoading(false);
+      setDecompileStage(null);
     }
-  }, [chainNum, data]);
+  }, [chainName, chainTitle, data, rootCode]);
 
   useEffect(() => {
     void load(false);
     return () => abortRef.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chainParam, addressParam]);
+
+  // 侧栏宽度拖拽
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!splitDragRef.current) return;
+      const x = Math.min(560, Math.max(220, e.clientX));
+      setSideW(x);
+    };
+    const onUp = () => {
+      if (!splitDragRef.current) return;
+      splitDragRef.current = false;
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
 
   const files = useMemo<FileEntry[]>(() => {
     const out: FileEntry[] = [];
@@ -249,14 +306,24 @@ export function ContractView({
   const implFiles = files.filter((f) => f.scope === "impl");
   const hasRootSource = rootFiles.length > 0;
   const selected = useMemo(() => {
-    if (selectedKey === "bytecode" || selectedKey === "analysis" || selectedKey === "decompiled") {
-      return { kind: selectedKey as "bytecode" | "analysis" | "decompiled" };
+    if (selectedKey === DECOMPILED_FILE || selectedKey === ASM_FILE) {
+      return { kind: selectedKey } as const;
     }
     const [scope, ...rest] = selectedKey.split(":");
     const path = rest.join(":");
     const file = files.find((f) => f.scope === scope && f.path === path) || null;
     return file ? { kind: "file" as const, file } : null;
   }, [selectedKey, files]);
+
+  // 同步当前标签显示的文件名
+  useEffect(() => {
+    if (!activeTabKey) return;
+    const name =
+      selected?.kind === "file"
+        ? selected.file.path.split("/").pop() || selected.file.path
+        : selected?.kind || "";
+    if (name) onUpdateTab(activeTabKey, { file: name });
+  }, [activeTabKey, selected, onUpdateTab]);
 
   const sections = useMemo<TreeSection[]>(() => {
     if (!data) return [];
@@ -266,12 +333,12 @@ export function ContractView({
     if (hasRootSource) {
       out.push({
         key: "root",
-        title: rootReport.source?.meta.name || "合约",
-        subtitle: `${rootFiles.length} 文件`,
+        title: rootReport.source?.meta.name || "Contract",
+        subtitle: `${rootFiles.length} file${rootFiles.length === 1 ? "" : "s"}`,
         hint: rootReport.source?.meta.compiler?.version || undefined,
         files: rootFiles.map((f) => ({
           path: f.path,
-          badge: f.main ? "主" : undefined,
+          badge: f.main ? "main" : undefined,
         })),
         activePath: selected?.kind === "file" && selected.file.scope === "root" ? selected.file.path : null,
         onSelect: (p) => {
@@ -282,24 +349,16 @@ export function ContractView({
     } else if (rootReport.code && rootReport.code.size > 0) {
       out.push({
         key: "unverified",
-        title: rootReport.source?.meta.name || "未验证合约",
-        subtitle: formatBytes(rootReport.code.size),
-        hint: "反编译 + 字节码 + evmole 分析",
+        title: rootReport.source?.meta.name || "Unverified",
+        subtitle: `unverified contract · ${formatBytes(rootReport.code.size)}`,
+        hint: "",
         files: [
-          { path: "decompiled", subtitle: "Decompiled.sol" },
-          { path: "bytecode", subtitle: "bytecode" },
-          ...(analysis ? [{ path: "analysis", subtitle: "evmole 分析" }] : []),
+          { path: DECOMPILED_FILE, subtitle: "decompiled" },
+          { path: ASM_FILE, subtitle: "disassembled" },
         ],
-        activePath:
-          selected?.kind === "decompiled"
-            ? "decompiled"
-            : selected?.kind === "bytecode"
-              ? "bytecode"
-              : selected?.kind === "analysis"
-                ? "analysis"
-                : null,
+        activePath: selected?.kind === "file" ? null : selected?.kind || null,
         onSelect: (p) => {
-          setSelectedKey(p === "analysis" ? "analysis" : p === "decompiled" ? "decompiled" : "bytecode");
+          setSelectedKey(p === ASM_FILE ? ASM_FILE : DECOMPILED_FILE);
           setSidebarOpen(false);
         },
       });
@@ -309,12 +368,14 @@ export function ContractView({
       const resolution = data.resolution;
       out.push({
         key: "impl",
-        title: "实现合约",
-        subtitle: resolution?.implementation ? shortAddress(resolution.implementation) : undefined,
+        title: "Implementation",
+        subtitle: resolution?.implementation
+          ? shortAddress(resolution.implementation)
+          : `${implFiles.length} files`,
         hint: resolution?.kind || undefined,
         files: implFiles.map((f) => ({
           path: f.path,
-          badge: f.main ? "主" : undefined,
+          badge: f.main ? "main" : undefined,
         })),
         activePath: selected?.kind === "file" && selected.file.scope === "impl" ? selected.file.path : null,
         onSelect: (p) => {
@@ -329,54 +390,123 @@ export function ContractView({
           key: "facets",
           title: `Facets (${res.facets.length})`,
           subtitle: res.kind,
-          hint: "点击打开 facet 合约",
+          hint: "click to open a facet",
           files: res.facets.map((f) => ({
             path: f.address,
             subtitle: f.selectors?.length ? `${f.selectors.length} selectors` : undefined,
           })),
           activePath: null,
           onSelect: (p) => onOpenContract(chainName, p),
-          emptyText: "没有 facets",
+          emptyText: "No facets",
         });
       } else if (res.implementation) {
         out.push({
           key: "impl-link",
-          title: "实现合约",
+          title: "Implementation",
           subtitle: shortAddress(res.implementation),
           hint: res.kind,
-          files: [{ path: res.implementation, subtitle: "打开实现合约" }],
+          files: [{ path: res.implementation, subtitle: "open implementation" }],
           activePath: null,
           onSelect: (p) => onOpenContract(chainName, p),
         });
       }
     }
     return out;
-  }, [data, hasRootSource, rootFiles, implFiles, implBundle, analysis, selected, chainName, onOpenContract]);
+  }, [data, hasRootSource, rootFiles, implFiles, implBundle, selected, chainName, onOpenContract]);
+
+  // 组件卸载时清理状态栏提示定时器
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current != null) window.clearTimeout(statusTimerRef.current);
+    };
+  }, []);
+
+  const copyText = useCallback((text: string, label: string) => {
+    const flash = (msg: string) => {
+      setStatusNote(msg);
+      if (statusTimerRef.current != null) window.clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = window.setTimeout(() => {
+        statusTimerRef.current = null;
+        setStatusNote((cur) => (cur === msg ? null : cur));
+      }, 2000);
+    };
+    try {
+      if (!navigator.clipboard) {
+        flash("复制失败（当前环境不支持剪贴板），请手动选择文本复制");
+        return;
+      }
+      navigator.clipboard
+        .writeText(text)
+        .then(() => flash(`${label} 已复制（${text.length.toLocaleString("en-US")} 字符）`))
+        .catch(() => flash("复制失败（浏览器拒绝剪贴板权限），请手动选择文本复制"));
+    } catch {
+      flash("复制失败，请手动选择文本复制");
+    }
+  }, []);
+
+  const activeContent = useMemo(() => {
+    if (selected?.kind === "file") {
+      return {
+        kind: "file" as const,
+        text: selected.file.content,
+        language: selected.file.language,
+        path: selected.file.path,
+        label: selected.file.path.split("/").pop() || selected.file.path,
+      };
+    }
+    if (selected?.kind === DECOMPILED_FILE && artifacts) {
+      return {
+        kind: "artifact" as const,
+        text: artifacts.solidity,
+        language: "solidity",
+        path: DECOMPILED_FILE,
+        label: DECOMPILED_FILE,
+      };
+    }
+    if (selected?.kind === ASM_FILE && artifacts) {
+      return {
+        kind: "artifact" as const,
+        text: artifacts.asm,
+        language: "plain",
+        path: ASM_FILE,
+        label: ASM_FILE,
+      };
+    }
+    return null;
+  }, [selected, artifacts]);
 
   if (loading) {
     return (
-      <div className="state-panel">
-        <div className="spinner" aria-hidden="true" />
-        <p>正在读取 {shortAddress(addressParam, 10, 8)} …</p>
-        <p className="small dim">首次抓取会依次查询 Sourcify / Etherscan / Blockscout / Routescan</p>
+      <div className="main">
+        <div className="detail empty-state">
+          <div className="state-panel">
+            <div className="spinner" aria-hidden="true" />
+            <p>正在读取 {shortAddress(addressParam, 10, 8)} …</p>
+            <p className="small dim">首次抓取会依次查询 Sourcify / Etherscan / Blockscout / Routescan</p>
+          </div>
+        </div>
       </div>
     );
   }
 
   if (error || !data) {
     return (
-      <div className="state-panel">
-        <h2>无法读取合约</h2>
-        <p className="error-text">{error || "未知错误"}</p>
-        <div className="state-actions">
-          <button type="button" className="btn" onClick={() => void load(true)}>
-            重试
-          </button>
-          {explorer && (
-            <a className="btn ghost" href={explorer} target="_blank" rel="noopener noreferrer">
-              在浏览器打开 ↗
-            </a>
-          )}
+      <div className="main">
+        <div className="detail empty-state">
+          <div className="state-panel">
+            <h2>无法读取合约</h2>
+            <p className="error-text">{error || "未知错误"}</p>
+            <div className="state-actions">
+              <button type="button" className="btn" onClick={() => void load(true)}>
+                重试
+              </button>
+              {explorer && (
+                <a className="btn ghost" href={explorer} target="_blank" rel="noopener noreferrer">
+                  在浏览器打开 ↗
+                </a>
+              )}
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -386,219 +516,150 @@ export function ContractView({
   const meta = root.source?.meta;
   const res = data.resolution;
   const isProxy = !!res && res.kind !== "none";
-  const codeContent = rootCode?.code || "";
-  const displayBytecode = chunkBytecode(codeContent);
+  const sidebarVisible = sections.length > 0;
+
+  const rightStatus: Array<{ text: string; title?: string }> = [];
+  rightStatus.push({ text: `${chainTitle}:${shortAddress(root.address)}`, title: root.address });
+  if (hasRootSource) {
+    rightStatus.push({
+      text: `${meta?.provider || ""} ${meta?.match || ""} · ${meta?.language || ""} ${
+        (meta?.compiler?.version || "").split("+")[0]
+      }`.trim(),
+    });
+  } else if (selected?.kind === ASM_FILE) {
+    rightStatus.push({
+      text: `unverified · disassembled${artifacts?.compiler ? ` · ${artifacts.compiler}` : ""}`,
+    });
+  } else {
+    rightStatus.push({
+      text: `unverified · decompiled${artifacts?.compiler ? ` · ${artifacts.compiler}` : ""}`,
+    });
+  }
+  rightStatus.push({ text: `Ln ${cursor.line}, Col ${cursor.col}` });
+
+  const leftStatus = statusNote || activeContent?.path || "";
+  const needsArtifact = selected?.kind === DECOMPILED_FILE || selected?.kind === ASM_FILE;
 
   return (
-    <div className="contract-view">
-      <header className="contract-head">
-        <div className="contract-title">
-          <div className="crumb small dim">
-            <span>{chainTitle}</span>
-            <span>/</span>
-            <span className="mono">{shortAddress(root.address, 8, 6)}</span>
-          </div>
-          <h1>
-            {meta?.name || (root.status === "not_verified" ? "未验证合约" : "合约")}{" "}
-            <span className={`status-pill status-${root.status}`}>{providerLabel(root)}</span>
-          </h1>
-          <div className="meta-row small dim">
-            {meta?.compiler?.version && <span>solc {meta.compiler.version}</span>}
-            {meta?.license && <span>{meta.license}</span>}
-            {root.code && <span>{root.code.size} bytes</span>}
-            {isProxy && (
-              <span className="proxy-pill">
-                {res!.kind}
-                {res!.variant ? ` (${res!.variant})` : ""}
+    <div className={`main ${sidebarVisible ? "" : "side-empty"} ${sidebarOpen ? "side-open" : ""}`}>
+      {sidebarVisible && (
+        <>
+          <aside className="sidebar sidebar-desk" style={{ width: sideW }}>
+            <FileTree sections={sections} />
+            <SidebarRecent recent={recent} onOpenRecent={onOpenRecent} />
+          </aside>
+          <div
+            className="split"
+            title="Drag to resize"
+            onMouseDown={() => {
+              splitDragRef.current = true;
+              document.body.style.cursor = "col-resize";
+              document.body.style.userSelect = "none";
+            }}
+          />
+        </>
+      )}
+      {sidebarOpen && <div className="scrim" onClick={() => setSidebarOpen(false)} />}
+
+      <section className="detail">
+        <TabBar
+          tabs={tabs}
+          activeKey={activeTabKey}
+          onSelect={onSelectTab}
+          onClose={onCloseTab}
+          onFiles={sidebarVisible ? () => setSidebarOpen(true) : undefined}
+        />
+        {(notice || root.error || root.status === "no_code" || isProxy) && (
+          <div className="banner">
+            {notice && <span>{notice}</span>}
+            {!notice && root.error && root.status !== "not_verified" && (
+              <span>
+                {root.error.kind}: {root.error.message}
               </span>
             )}
-            {meta?.fetched_at && <span>{formatAgo(meta.fetched_at)}</span>}
+            {!notice && root.status === "no_code" && (
+              <span>
+                该地址在 {chainTitle} 上没有合约代码（EOA 或尚未部署）。
+                {root.code?.delegation && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    style={{ marginLeft: 8 }}
+                    onClick={() => onOpenContract(chainName, root.code!.delegation!)}
+                  >
+                    打开 EIP-7702 委托地址 {shortAddress(root.code.delegation)}
+                  </button>
+                )}
+              </span>
+            )}
+            {!notice && root.status !== "no_code" && isProxy && (
+              <span>
+                {res!.kind}
+                {res!.variant ? ` (${res!.variant})` : ""}
+                {res!.facets?.length ? ` · ${res!.facets.length} facets` : ""}
+              </span>
+            )}
           </div>
-        </div>
-        <div className="contract-actions">
-          <button
-            type="button"
-            className="btn ghost"
-            onClick={() => {
-              navigator.clipboard?.writeText(root.address).then(() => setDetailNote("地址已复制")).catch(() => setDetailNote("复制失败，请手动选择地址复制"));
-            }}
-          >
-            复制地址
-          </button>
-          <button type="button" className="btn ghost" onClick={() => void load(true)}>
-            刷新
-          </button>
-          {explorer && (
-            <a className="btn ghost" href={explorer} target="_blank" rel="noopener noreferrer">
-              浏览器 ↗
-            </a>
-          )}
-        </div>
-      </header>
+        )}
 
-      {detailNote && <div className="notice">{detailNote}</div>}
-      {root.error && root.status !== "not_verified" && (
-        <div className="notice warn">
-          {root.error.kind}: {root.error.message}
-        </div>
-      )}
-      {root.status === "no_code" && (
-        <div className="state-panel compact">
-          <p>该地址在 {chainTitle} 上没有合约代码（EOA 或尚未部署）。</p>
-          {root.code?.delegation && (
-            <button type="button" className="btn" onClick={() => onOpenContract(chainName, root.code!.delegation!)}>
-              打开 EIP-7702 委托地址 {shortAddress(root.code.delegation)}
-            </button>
-          )}
-        </div>
-      )}
-      {isProxy && res?.facets && res.facets.length > 0 && (
-        <div className="notice">
-          这是一个 {res.kind}（{res.facets.length} 个 facets）。左侧已列出 facets，点击可逐个查看源码。
-        </div>
-      )}
-
-      <div className={`workbench ${sidebarOpen ? "sidebar-open" : ""}`}>
-        <aside className="sidebar">
-          <FileTree sections={sections} />
-        </aside>
-        {sidebarOpen && <div className="scrim" onClick={() => setSidebarOpen(false)} />}
-        <section className="viewer">
-          <div className="viewer-bar">
-            <button
-              type="button"
-              className="btn ghost sidebar-toggle"
-              onClick={() => setSidebarOpen(true)}
-            >
-              文件
-            </button>
-            <span className="mono viewer-path">
-              {selected?.kind === "file"
-                ? `${selected.file.scope === "impl" ? "impl · " : ""}${selected.file.path}`
-                : selected?.kind === "decompiled"
-                  ? "Decompiled.sol"
-                  : selected?.kind === "analysis"
-                    ? "evmole 分析"
-                    : selected?.kind === "bytecode"
-                      ? "bytecode"
-                      : "未选择文件"}
-            </span>
-            <div className="viewer-actions">
-              {selected?.kind === "file" && (
+        <div className="editor-wrap">
+          {needsArtifact && !artifacts ? (
+            <div className="state-panel">
+              {decompileError ? (
                 <>
-                  <button
-                    type="button"
-                    className="btn ghost small"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(selected.file.content).then(() => setDetailNote("源码已复制")).catch(() => setDetailNote("复制失败，请手动选择源码复制"));
-                    }}
-                  >
-                    复制
-                  </button>
-                  <button
-                    type="button"
-                    className="btn ghost small"
-                    onClick={() => setSearchSignal((n) => n + 1)}
-                  >
-                    搜索
-                  </button>
-                </>
-              )}
-              {selected?.kind === "decompiled" &&
-              (decompile ? (
-                <Suspense fallback={<div className="state-panel compact">加载代码查看器…</div>}>
-                  <CodeViewer
-                    value={decompile.solidity}
-                    language="solidity"
-                    dark={dark}
-                    searchSignal={searchSignal}
-                  />
-                </Suspense>
-              ) : decompileLoading ? (
-                <div className="state-panel compact">
-                  <div className="spinner" aria-hidden="true" />
-                  <p className="dim">正在反编译（服务端 evmole 分析）…</p>
-                </div>
-              ) : (
-                <div className="state-panel compact">
-                  <p className="error-text">{decompileError || "反编译结果不可用"}</p>
+                  <p className="error-text">{decompileError}</p>
                   <div className="state-actions">
                     <button type="button" className="btn small" onClick={() => void retryDecompile()}>
                       重试反编译
                     </button>
                   </div>
-                </div>
-              ))}
-            {selected?.kind === "bytecode" && (
-                <button
-                  type="button"
-                  className="btn ghost small"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(codeContent).then(() => setDetailNote("字节码已复制")).catch(() => setDetailNote("复制失败，请手动选择字节码复制"));
-                  }}
-                >
-                  复制
-                </button>
-              )}
-              {selected?.kind === "decompiled" && decompile && (
+                </>
+              ) : (
                 <>
-                  <button
-                    type="button"
-                    className="btn ghost small"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(decompile.solidity).then(() => setDetailNote("反编译代码已复制")).catch(() => setDetailNote("复制失败，请手动选择代码复制"));
-                    }}
-                  >
-                    复制
-                  </button>
-                  <button
-                    type="button"
-                    className="btn ghost small"
-                    onClick={() => setSearchSignal((n) => n + 1)}
-                  >
-                    搜索
-                  </button>
+                  <div className="spinner" aria-hidden="true" />
+                  <p className="dim">{decompileStage || "正在反编译…"}</p>
                 </>
               )}
             </div>
-          </div>
-          <div className="viewer-body">
-            {selected?.kind === "file" && (
+          ) : activeContent ? (
+            <>
+              <div className="code-actions">
+                <button
+                  type="button"
+                  className="btn small"
+                  title="复制当前文件全部内容（也可点击代码区后按 ⌘A / Ctrl+A 全选、⌘C / Ctrl+C 复制）"
+                  onClick={() => copyText(activeContent.text, activeContent.label)}
+                >
+                  复制全部
+                </button>
+                <button
+                  type="button"
+                  className="btn small"
+                  title="搜索（⌘F / Ctrl+F）"
+                  onClick={() => setSearchSignal((n) => n + 1)}
+                >
+                  搜索
+                </button>
+              </div>
               <Suspense fallback={<div className="state-panel compact">加载代码查看器…</div>}>
                 <CodeViewer
-                  value={selected.file.content}
-                  language={selected.file.language}
+                  value={activeContent.text}
+                  language={activeContent.language}
                   dark={dark}
                   searchSignal={searchSignal}
+                  onCursor={setCursor}
                 />
               </Suspense>
-            )}
-            {selected?.kind === "bytecode" &&
-              (displayBytecode ? (
-                <Suspense fallback={<div className="state-panel compact">加载代码查看器…</div>}>
-                  <CodeViewer value={displayBytecode} language="plain" dark={dark} />
-                </Suspense>
-              ) : (
-                <div className="state-panel compact">
-                  <p className="dim">字节码加载中或不可用。</p>
-                </div>
-              ))}
-            {selected?.kind === "analysis" &&
-              (analysis ? (
-                <AnalysisPanel analysis={analysis} />
-              ) : (
-                <div className="state-panel compact">
-                  <p className="dim">分析结果不可用。</p>
-                </div>
-              ))}
-            {!selected && (
-              <div className="state-panel compact">
-                <p className="dim">从左侧选择一个文件查看代码。</p>
-              </div>
-            )}
-          </div>
-        </section>
-      </div>
+            </>
+          ) : (
+            <div className="state-panel compact">
+              <p className="dim">从左侧选择一个文件查看代码。</p>
+            </div>
+          )}
+        </div>
+
+        <StatusBar left={leftStatus} leftTitle={leftStatus} notice={!!statusNote} right={rightStatus} />
+      </section>
     </div>
   );
 }
