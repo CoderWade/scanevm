@@ -35,7 +35,10 @@ impl Cache {
         let env_disabled = std::env::var_os("SCANEVM_NO_CACHE")
             .map(|v| !v.is_empty())
             .unwrap_or(false);
-        let dir = dirs::home_dir().map(|h| h.join(".scanevm").join("cache"));
+        let dir = std::env::var_os("SCANEVM_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".scanevm").join("cache")));
         let enabled = !force_disable && !env_disabled && dir.is_some();
         Cache { dir, enabled }
     }
@@ -95,6 +98,10 @@ impl Cache {
     }
 
     fn path(&self, key: &str) -> Option<PathBuf> {
+        // 拒绝可疑键名（Web 场景防御性检查；正常键经哈希后本就不含路径）
+        if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") || key.contains('\0') {
+            return None;
+        }
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         Some(

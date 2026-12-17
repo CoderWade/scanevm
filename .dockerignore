@@ -1,0 +1,13 @@
+target
+web/node_modules
+web/dist
+.git
+.github
+docs
+research
+node_modules
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

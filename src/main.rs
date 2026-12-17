@@ -1,25 +1,10 @@
-mod cache;
-mod chains;
-mod client;
-mod commands;
-mod config;
-mod diamond;
-mod error;
-mod fetch;
-mod output;
-mod proxy;
-mod rpc;
-mod sources;
-mod trace;
-mod tx;
-mod util;
-
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use config::Config;
-use error::Result;
-
-use commands::{chains::ChainsArgs, config::ConfigArgs, contract::ContractCommand, tx::TxArgs};
+use scanevm::commands::{
+    chains::ChainsArgs, config::ConfigArgs, contract::ContractCommand, tx::TxArgs,
+};
+use scanevm::config::Config;
+use scanevm::error::Result;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,7 +41,7 @@ order (see `scanevm chains`). No key is needed: an Etherscan key (config set-key
 K2 ...) adds Etherscan as a source and as a fallback for chain reads. Verified
 non-proxy source is cached permanently; proxy (upgradeable) contracts are always
 fetched fresh. Pass --no-cache to skip the cache entirely for one run.
-Env: ETHERSCAN_API_KEYS (comma-separated pool), ETHERSCAN_API_KEY, SCANEVM_NO_CACHE=1.";
+Env: ETHERSCAN_API_KEYS, ETHERSCAN_API_KEY, SCANEVM_NO_CACHE.";
 
 #[derive(Debug, Subcommand)]
 enum Commands {
@@ -89,9 +74,9 @@ async fn main() {
 
 async fn run(command: Commands, cfg: &Config) -> Result<()> {
     match command {
-        Commands::Contract(cmd) => commands::contract::run(&cmd, cfg).await,
-        Commands::Tx(args) => commands::tx::run(&args, cfg).await,
-        Commands::Chains(args) => commands::chains::run(&args, cfg).await,
-        Commands::Config(args) => commands::config::run(&args, cfg).await,
+        Commands::Contract(cmd) => scanevm::commands::contract::run(&cmd, cfg).await,
+        Commands::Tx(args) => scanevm::commands::tx::run(&args, cfg).await,
+        Commands::Chains(args) => scanevm::commands::chains::run(&args, cfg).await,
+        Commands::Config(args) => scanevm::commands::config::run(&args, cfg).await,
     }
 }

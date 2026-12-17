@@ -11,6 +11,37 @@ scanevm source 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 -c ethereum --impl --s
 scanevm tx 0x83c0b609e4ecc02afc6af4bc8d5d54348e2ad82e6af4197a5ed3618afa4cdf54 -c ethereum --save ./tx
 ```
 
+## Web app (self-hosted)
+
+This repository also builds a self-hosted web app on top of the same core library:
+
+- **`scanevm-api`** (Rust, `src/web/`): HTTP API compatible with the scan service's
+  `/api/v1/*` shape (`chains`, `target`, `contracts/{chain}/{address}`,
+  `/code`, `/bundle`, `/abi`, `/analysis`, `tx/{chain}/{hash}`), bytecode analysis
+  with evmole, hub SSO (`scanevm_session`, `wsid` validation against the workspace),
+  unified logout, and static SPA hosting.
+- **`web/`** (Vite + React + TypeScript + CodeMirror 6): contract source viewer with
+  file tree, tabs, search, proxy/facet navigation, transaction call-chain view,
+  unverified bytecode view + evmole analysis, recent history, shareable hash links,
+  light/dark theme and mobile drawer layout.
+
+Local quick start:
+
+```sh
+# 1) build the API (Rust >= 1.90 required by evmole 0.10)
+cargo build --bin scanevm-api
+
+# 2) build the frontend
+cd web && npm ci && npm run build && cd ..
+
+# 3) run against a local workspace (SSO secret must match)
+WS_SSO_SECRET=<same as workspace> WS_WORKSPACE_URL=http://localhost:3300 WS_WORKSPACE_INTERNAL_URL=http://127.0.0.1:3300 COOKIE_SECURE=false SCANEVM_STATIC_DIR=web/dist SCANEVM_PORT=8100 ./target/debug/scanevm-api
+```
+
+Production uses Docker (`docker-compose.yml`, multi-stage image `scanevm-web:local`)
+behind nginx; login goes through the workspace (`/go/scanevm` → `?_ws=` → `/api/auth/sso`).
+See `docs/ops/RUNBOOK.md` for deployment and `docs/design/FEATURES.md` for the full map.
+
 ## Where the source comes from
 
 Each chain lists its providers in order (`scanevm chains` shows them). scanevm asks them

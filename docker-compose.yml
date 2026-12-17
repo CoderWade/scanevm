@@ -1,0 +1,46 @@
+services:
+  scanevm-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: scanevm-web:local
+    container_name: scanevm-web
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SCANEVM_HOST: 0.0.0.0
+      SCANEVM_PORT: "8100"
+      SCANEVM_STATIC_DIR: /app/web/dist
+      SCANEVM_CACHE_DIR: /data/cache
+      WS_WORKSPACE_URL: ${WS_WORKSPACE_URL:-https://workspace.timeminer.cc}
+      WS_WORKSPACE_INTERNAL_URL: ${WS_WORKSPACE_INTERNAL_URL:-http://gateway-workspace:3300}
+      WS_INTERNAL_SECRET: ${WS_INTERNAL_SECRET:-}
+      WS_SESSION_EPOCH: ${WS_SESSION_EPOCH:-0}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+    networks:
+      - default
+      - timeminer
+    volumes:
+      - scanevm-cache:/data/cache
+    ports:
+      - "127.0.0.1:${SCANEVM_PORT:-8100}:8100"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8100/api/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  scanevm-cache:
+
+networks:
+  timeminer:
+    external: true
+    name: timeminer_default

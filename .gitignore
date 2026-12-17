@@ -1,2 +1,10 @@
 /target
 /.claude
+/web/node_modules
+/web/dist
+/cache
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

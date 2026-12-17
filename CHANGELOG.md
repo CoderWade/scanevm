@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-12-17
+
+### Added
+- **Self-hosted web app** (`scanevm-api` + `web/`): workspace SSO protected contract
+  source reader with `/api/v1/*` HTTP API (chains, target, contract, code, bundle, abi,
+  analysis, tx), evmole bytecode analysis, unified logout (`wsid`-bound tickets), static
+  SPA hosting, Docker multi-stage image and systemd unit.
+- `scanevm` is now a Rust library (`src/lib.rs`) shared by the CLI and the API binary.
+- `SCANEVM_CACHE_DIR` environment override for the cache directory.
+
 ## [0.3.2]
 
 ### Added

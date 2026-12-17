@@ -58,6 +58,13 @@ pub fn is_address(s: &str) -> bool {
         && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A `0x` transaction hash of 64 hex digits.
+pub fn is_tx_hash(s: &str) -> bool {
+    s.len() == 66
+        && (s.starts_with("0x") || s.starts_with("0X"))
+        && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A chain's own precompile ranges (inclusive, 40 lowercase hex digits), as
 /// the scan core's chains.toml lists them: HyperEVM's HyperCore precompiles.
 fn chain_precompiles(chain_id: u64) -> &'static [(&'static str, &'static str)] {
