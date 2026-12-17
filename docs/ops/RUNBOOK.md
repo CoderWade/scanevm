@@ -9,7 +9,7 @@
 |---|---|
 | 产物 1 | GitHub Releases 多平台 CLI 二进制（`.github/workflows/release.yml`） |
 | 产物 2 | Docker 镜像 `scanevm-web:local`（`scanevm-api` + `web/dist`）或宿主机构建 `bin/scanevm-api` |
-| 域名 | `https://scanevm.timeminer.cc`（Cloudflare + nginx 反代到 `127.0.0.1:8100`） |
+| 域名 | `https://scanevm.timeminer.cc`（Cloudflare + nginx 反代到 `127.0.0.1:8110`；服务器 8100 被 timeminer-tools 占用，宿主端口统一用 8110，容器内仍 8100） |
 | 服务器 | eu-advance `37.60.225.166`（SSH 2222，用户 deploy） |
 | 反代 | workspace 模板 `scripts/nginx/timeminer.conf.example` 的 `scanevm.timeminer.cc` server 块 |
 | 目录 | 容器部署 `/opt/timeminer/scanevm`（compose）；宿主机构建约定 `/opt/timeminer/scanevm/{bin,web/dist,cache}` |
@@ -47,7 +47,7 @@ chmod 600 .env
 # 2) 构建并启动
 docker compose up -d --build
 docker compose ps
-curl -fsS http://127.0.0.1:8100/api/health   # {"ok":true,"service":"scanevm"}
+curl -fsS http://127.0.0.1:8110/api/health   # {"ok":true,"service":"scanevm"}
 
 # 3) nginx（首次需证书）：在 /etc/nginx/sites-available/timeminer.conf 加 scanevm 块
 #    （见 workspace/scripts/nginx/timeminer.conf.example），
@@ -67,7 +67,7 @@ sudo nginx -t && sudo systemctl reload nginx
 3. **先放行 80 块**（模板里的 80 server 块已包含 `/.well-known/acme-challenge/` 与跳 443）；在启用 443 块前执行
    `sudo certbot certonly --webroot -w /var/www/html -d scanevm.timeminer.cc` 签发证书（目录 `/etc/letsencrypt/live/scanevm.timeminer.cc/` 生成后 443 块才能通过 `nginx -t`）。
 4. 迁移 workspace：同步 workspace 代码 → 重建 `gateway-workspace`（entrypoint 自动应用 `0013_r39_scanevm_web.sql` 与 seed）→ 确认 `applications.scanevm.kind='managed'`、`permissions` 有 `scanevm.core.view`。
-5. 部署 scanevm：`/opt/timeminer/scanevm` 放 `.env`（`WS_INTERNAL_SECRET` 必须与 workspace 一致且不同于 `WS_SSO_SECRET`）→ `docker compose up -d --build` → `curl http://127.0.0.1:8100/api/health`。
+5. 部署 scanevm：`/opt/timeminer/scanevm` 放 `.env`（`WS_INTERNAL_SECRET` 必须与 workspace 一致且不同于 `WS_SSO_SECRET`）→ `docker compose up -d --build` → `curl http://127.0.0.1:8110/api/health`。
 6. nginx：把模板 scanevm 443 块加入 `/etc/nginx/sites-available/timeminer.conf` → `sudo nginx -t && sudo systemctl reload nginx`。
 7. 按 §4 验证后，工作台首页应出现 scanevm 卡片；`/go/scanevm` 登录后应落到 `https://scanevm.timeminer.cc/`。
 

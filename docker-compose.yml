@@ -24,7 +24,7 @@ services:
     volumes:
       - scanevm-cache:/data/cache
     ports:
-      - "127.0.0.1:${SCANEVM_PORT:-8100}:8100"
+      - "127.0.0.1:${SCANEVM_PORT:-8110}:8100"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8100/api/health >/dev/null || exit 1"]
       interval: 30s
