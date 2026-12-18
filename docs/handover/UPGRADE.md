@@ -33,7 +33,7 @@
 
 ## 1. 本项目涉及的改造项
 
-来自 `workspace/docs/planning/workspace-refactor-plan.md` §6。**勾选表示该项目的这一项已完成并写进了下面的记录。**
+早期改造项编号来自历史规划（已删除）；**已上线状态以本文件 §0 与 `docs/design/FEATURES.md` 为准**，历史复审记录见 `workspace/docs/reviews/`。
 
 | 完成 | 改造项 | 说明 |
 |---|---|---|
