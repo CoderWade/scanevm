@@ -9,7 +9,6 @@
 | 目录 | 内容 |
 |---|---|
 | `docs/handover/` | 交接手册（UPGRADE.md）：系统现状、改代码规则、已知缺口 |
-| `docs/planning/` | 规划、测试台账、路线图、待办 |
 | `docs/design/` | 设计与调研文档 |
 | `docs/ops/` | 运维手册（RUNBOOK.md）+ 部署/操作指南 |
 
@@ -24,3 +23,4 @@
 ### 设计
 
 - [功能点清单](./design/FEATURES.md) — `design/FEATURES.md`
+- [变更日志](../CHANGELOG.md) — `CHANGELOG.md`

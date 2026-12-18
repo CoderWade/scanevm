@@ -17,30 +17,36 @@ This repository also builds a self-hosted web app on top of the same core librar
 
 - **`scanevm-api`** (Rust, `src/web/`): HTTP API compatible with the scan service's
   `/api/v1/*` shape (`chains`, `target`, `contracts/{chain}/{address}`,
-  `/code`, `/bundle`, `/abi`, `/analysis`, `tx/{chain}/{hash}`), bytecode analysis
-  with evmole, hub SSO (`scanevm_session`, `wsid` validation against the workspace),
-  unified logout, and static SPA hosting.
+  `/code`, `/bundle`, `/abi`, `/analysis`, `GET /api/v1/tx/{chain}/{hash}`,
+  `POST /api/v1/lookup`, `POST /api/v1/contracts/{chain}/{address}/storage-values`),
+  bytecode analysis with evmole, `GET /api/health`, `/api/auth/{sso,me,logout}`
+  (hub SSO `scanevm_session`, `wsid` validation against the workspace),
+  unified logout, static SPA hosting, and `POST /api/internal/decompile`
+  (internal-only, `x-internal-secret`; nginx returns 404 for `/api/internal` on the public domain).
 - **`web/`** (Vite + React + TypeScript + CodeMirror 6): contract source viewer with
   file tree, tabs, search, proxy/facet navigation, transaction call-chain view,
-  unverified `Decompiled.sol` (dataflow decompiler in a browser worker) + `bytecode.asm`,
+  unverified `Decompiled.sol` (dataflow decompiler in a browser worker, with a
+  server-side internal runner for audit: Rust + Node `worker_threads`, see RUNBOOK §5) + `bytecode.asm`,
   evmole analysis, recent history, shareable hash links,
   light/dark theme and mobile drawer layout.
 
 Local quick start:
 
 ```sh
-# 1) build the API (Rust >= 1.90 required by evmole 0.10)
+# 1) build the API (Rust >= 1.100 required by evmole 0.10.2; Dockerfile uses rust:1.100)
 cargo build --bin scanevm-api
 
 # 2) build the frontend
 cd web && npm ci && npm run build && cd ..
 
 # 3) run against a local workspace (SSO secret must match)
-WS_SSO_SECRET=<same as workspace> WS_WORKSPACE_URL=http://localhost:3300 WS_WORKSPACE_INTERNAL_URL=http://127.0.0.1:3300 COOKIE_SECURE=false SCANEVM_STATIC_DIR=web/dist SCANEVM_PORT=8100 ./target/debug/scanevm-api
+WS_SSO_SECRET=<same as workspace> WS_INTERNAL_SECRET=<different secret, >=32 chars> WS_WORKSPACE_URL=http://localhost:3300 WS_WORKSPACE_INTERNAL_URL=http://127.0.0.1:3300 COOKIE_SECURE=false SCANEVM_STATIC_DIR=web/dist SCANEVM_PORT=8100 ./target/debug/scanevm-api
 ```
 
 Production uses Docker (`docker-compose.yml`, multi-stage image `scanevm-web:local`)
 behind nginx; login goes through the workspace (`/go/scanevm` → `?_ws=` → `/api/auth/sso`).
+`WS_INTERNAL_SECRET` must differ from `WS_SSO_SECRET` (startup rejects missing/short/identical secrets).
+Public nginx returns 404 for `/api/internal` (internal decompile is only reachable from the container network).
 See `docs/ops/RUNBOOK.md` for deployment and `docs/design/FEATURES.md` for the full map.
 
 ## Where the source comes from

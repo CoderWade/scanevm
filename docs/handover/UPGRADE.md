@@ -11,12 +11,12 @@
 | 项 | 值 |
 |---|---|
 | 项目 | scanevm |
-| 职责 | 跨链合约源码抓取 CLI（非 Web） |
-| 技术栈 | Rust CLI + GitHub Releases |
-| 域名 | 无站点 |
-| 风险级别 | C（非 Web） |
-| 本阶段 | **Phase E（可选）** |
-| 分支 | `upgrade/unified-workspace` |
+| 职责 | 跨链合约源码抓取 CLI + 自托管 Web 合约阅读器（Rust API + Vite 前端） |
+| 技术栈 | Rust（axum API + CLI）+ Vite/React 前端 + Node decompile runner + Docker |
+| 域名 | `https://scanevm.timeminer.cc` |
+| 风险级别 | B（只读工具；已从 C 升级为 managed Web 应用） |
+| 本阶段 | 已上线（R39 Web + R41/R42 反编译 + R43 账号菜单 + R48 内部反编译接口） |
+| 分支 | `main` |
 
 ---
 
@@ -24,8 +24,8 @@
 
 | 项 | 状态 |
 |---|---|
-| 代码改动 | **Phase C5 完成**（分发链路修正） |
-| 验证 | grep 确认无残留第三方引用；cargo 未安装故未构建 |
+| 代码改动 | R39 自托管 Web + SSO；R41/R42 未验证合约反编译/4byte/存储值/源站风格 UI；R43 账号菜单；R48 `POST /api/internal/decompile` |
+| 验证 | `cargo test` 约 106 测试 / 6 ignored；`web` typecheck + build；Docker 镜像构建；线上 `/api/health` 与 `/go/scanevm` 验证通过 |
 
 > 每次完成一项就更新上表，并在下面新增/填充对应小节。
 
@@ -74,17 +74,7 @@ curl -s https://api.github.com/repos/lxhyl/scanevm/releases | jq length
 ⚠️ 早期写法只查了 4 个路径，**漏掉了 `src/`、`scripts/` 等目录**。
 全仓扫描后确认其余目录无残留（src 里没有自更新 URL 或 UA 字符串）。
 
-### 仍未做：需要你打第一个 tag
-
-改完引用后，**还需要打一个 tag 才会产生 Release 资产**：
-```bash
-git tag v0.3.2
-git push origin v0.3.2
-# release.yml 会构建 5 个平台并发布
-```
-在此之前，`install.sh` 会 404（因为自有仓库没有 Release 可下载）。
-
-**这个动作需要你来做**——打 tag 会触发 CI 并发 Release，属于对外发布行为。
+（历史记录：release tag 由仓库维护者按需发布；当前主线版本见 `Cargo.toml` / `CHANGELOG.md`。）
 
 ### `SCN-01` 分发口径：已定
 
@@ -123,14 +113,16 @@ git push origin v0.3.2
 
 | 项 | 为什么没做 | 何时做 |
 |---|---|---|
-| （待填） | | |
+| 多副本共享 wsid 缓存 | 当前单实例内存缓存（30s） | 多副本时换共享缓存（Redis） |
+| `raw_json`/缓存清理任务 | 当前仅按目录/卷增长 | 需要时加清理脚本 |
 
 ---
 
 ## 4. 本项目特有的注意事项
 
-- **不是网站，是 Rust CLI**。工作台只能登记为「下载」条目。
-- **`install.sh` 的 REPO 和 release body 都指向 `lxhyl/scanevm`**，而 `CoderWade/scanevm` 的 Releases 是 0 个 —— 按 README 装的人装的是别人的二进制。
+- **同时是 CLI 与 Web 应用（managed）**：工作台 `applications.scanevm` 为 managed / `https://scanevm.timeminer.cc` / `scanevm.core.view`（R39 起，不再是 download 条目）。
+- **启动强制 `WS_SSO_SECRET` 与 `WS_INTERNAL_SECRET` 均 ≥32 且互不相同**；缺失/过短/相同直接拒绝启动。
+- **公网 nginx 对 `/api/internal` 返回 404**（无尾斜杠覆盖精确路径）；`POST /api/internal/decompile` 只允许容器内网 + `x-internal-secret`（供 audit worker）。
 
 ## 补正（R12 复审后，2026-12-14）
 
@@ -168,10 +160,7 @@ cargo install --git https://github.com/CoderWade/scanevm
 2. 确认 `https://github.com/CoderWade/scanevm/releases/latest/download/scanevm-<target>.tar.gz` 可下载
 3. 再合并 main / 对外公布安装命令
 
-### 3. 版本号
-
-`Cargo.toml` 仍是 `0.3.2`，与上游同版本。自有首次发布建议升到 `0.3.3`
-或带后缀（`0.3.2-cw.1`），否则无法从版本号区分上游与本仓库的构建。
+（历史记录）版本号已推进到 `0.4.0`（见 `Cargo.toml` / `CHANGELOG.md`）。
 
 ## R39：自托管 Web 合约阅读器（2026-12-17）
 
@@ -179,9 +168,9 @@ cargo install --git https://github.com/CoderWade/scanevm
   - 与工作台 R39 SSO 约定对齐：`_ws` 验签（aud=scanevm）/ jti 一次性 / `scanevm_session` 派生密钥 cookie / `wsid` 30s 回查 / 统一登出票据（typ=logout, wsid 绑定）/ 安全 next 校验。
   - `/api/v1/*`：chains、target（地址/交易/链接解析）、contract 聚合（root+resolution+implementations）、code、bundle、abi、analysis（evmole 0.10.2 服务端分析 + codehash 缓存）、lookup（4byte 代理）、storage-values（slot reader state override）、tx（trace）。
   - 静态 SPA 托管（`SCANEVM_STATIC_DIR`），HTML 门禁 + `/assets/*` 公开长缓存 + CSP 安全头；`SCANEVM_CACHE_DIR` 可覆盖缓存目录。
-- **前端**：`web/`（Vite 7 + React 19 + TS + CodeMirror 6）：合约文件树/高亮/复制/搜索、代理与 facets 导航、交易调用链、未验证合约字节码+evmole 分析、统一退出徽标、亮暗主题、移动端侧栏抽屉、hash 分享。
+- **前端**：`web/`（Vite 7 + React 19 + TS + CodeMirror 6）：源站风格 UI、合约文件树/高亮/复制/搜索、代理与 facets 导航、交易调用链、未验证合约反编译（Decompiled.sol / bytecode.asm）、evmole 分析、统一账号菜单（R43：返回工作台/退出登录）、亮暗主题、移动端侧栏抽屉、hash 分享。
 - **工作台接入**：`applications.scanevm` 改为 managed/`https://scanevm.timeminer.cc`/`scanevm.core.view`；所有角色默认授予该只读键（`ROLE_APP_ACCESS` 加 scanevm）；迁移 `0013_r39_scanevm_web.sql` 幂等更新存量库；`/go/scanevm` 签发 SSO、`/logout` 链加入 scanevm、注册表/ i18n / dev-all / nginx 模板更新。
 - **验证**：Rust 95 测试通过；前端 typecheck/build 通过；容器冒烟通过；workspace 158 测试与 build 通过；上线后按 RUNBOOK §4 做端到端验证。
-- **未验证合约反编译**：前端 `decompile-worker.js` + `evmole.wasm`（与 scanevm.dev 同款引擎）生成 `Decompiled.sol` / `bytecode.asm`，4byte 名称与存储默认值由后端代理。
+- **未验证合约反编译**：前端 `decompile-worker.js` + `evmole.wasm`（与 scanevm.dev 同款引擎）生成 `Decompiled.sol` / `bytecode.asm`，4byte 名称与存储默认值由后端代理；R48 另有服务端内部 runner（Rust API + Node `worker_threads`，`POST /api/internal/decompile`，供 audit 优先接入），复用同一套 worker 资产与格式化逻辑。
 - **未做**：多副本共享 wsid 缓存（当前单实例内存）。
 

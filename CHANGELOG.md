@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Server-side internal decompile endpoint** (`POST /api/internal/decompile`, R48):
+  Rust API + Node `worker_threads` runner reusing the browser worker assets and
+  formatter, protected by `x-internal-secret` only (not reachable from public nginx:
+  `/api/internal` returns 404). Used by the audit worker as first-priority decompiler.
+- Unified account menu (R43): avatar/name/email dropdown with "back to workspace"
+  and "logout" (replaces the standalone workspace badge/logout link).
+
 ## [0.4.0] — 2026-12-17
 
 ### Added
@@ -16,7 +26,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - macOS-style web UI matching scanevm.dev (toolbar, resizable sidebar + Recent, tab bar,
   status bar, welcome page, GitHub Primer code colours), custom chain selector dropdown,
   code-area one-click copy / select-all copy, and `Decompiled.sol` / `bytecode.asm` views
-  for unverified contracts.
+  for unverified contracts (source-style UI, `/api/v1/lookup` 4byte proxy and
+  `/api/v1/contracts/:chain/:address/storage-values` added in R42).
 - `scanevm` is now a Rust library (`src/lib.rs`) shared by the CLI and the API binary.
 - `SCANEVM_CACHE_DIR` environment override for the cache directory.
 

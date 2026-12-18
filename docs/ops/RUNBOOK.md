@@ -18,7 +18,7 @@
 ## 2. 本地 / CI 构建
 
 ```bash
-# Rust CLI + API（Rust >= 1.90：evmole 0.10.2 使用 btree_extract_if）
+# Rust CLI + API（Rust >= 1.100：evmole 0.10.2 使用 btree_extract_if；Dockerfile 用 rust:1.100-slim-bookworm）
 cargo build --release
 cargo test
 
@@ -85,9 +85,9 @@ curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' https://scanevm.timemin
 curl -s -o /dev/null -w '%{http_code}\n' https://scanevm.timeminer.cc/api/v1/chains     # 401
 # 4byte/存储接口（需会话）：POST /api/v1/lookup、POST /api/v1/contracts/56/<addr>/storage-values
 # 未验证合约反编译在浏览器端执行（/decompile-worker.js + /evmole.wasm，HTML 部署后应匿名可取得 200）
-# 服务端内部反编译接口（audit worker 用；带 x-internal-secret，公网 nginx 应 403）：
+# 服务端内部反编译接口（audit worker 用；带 x-internal-secret，公网 nginx 应 404）：
 #   POST /api/internal/decompile {"chain":"bsc","address":"0x...","bytecode":"0x..."}
-#   无密钥应 401；需具备 decompile-worker.js / bytecode-worker.js / evmole.wasm 与 server-dist/decompile-runner.mjs
+#   容器内网直连无密钥应 401（公网经 nginx 先被 404 拦截）；需具备 decompile-worker.js / bytecode-worker.js / evmole.wasm 与 server-dist/decompile-runner.mjs
 # 已登录浏览器/会话：
 #   工作台 → 应用卡片 scanevm → scanevm.timeminer.cc/?_ws=... → 302 去 query → 页面 200
 #   /api/auth/me 返回 user/perms/workspaceUrl；退出链接跳 https://workspace.timeminer.cc/logout
@@ -97,10 +97,10 @@ curl -s -o /dev/null -w '%{http_code}\n' https://scanevm.timeminer.cc/api/v1/cha
 ## 5. 运维注意
 
 - `WS_SSO_SECRET` / `WS_INTERNAL_SECRET` 必须与 workspace 一致，且两者必须不同（服务启动时会校验，缺失/过短/相同直接拒绝启动）；`WS_SESSION_EPOCH` 改变会让旧会话全部失效。
-- 内部反编译 `POST /api/internal/decompile`：仅 `x-internal-secret` 鉴权（与 audit worker 共享 `WS_INTERNAL_SECRET`），容器需加入 `timeminer_default` 网络供 audit worker 走 `scanevm-web:8100` 调用；并发 `SCANEVM_DECOMPILE_CONCURRENCY`（默认 2）、总超时 `SCANEVM_DECOMPILE_TIMEOUT_MS`（默认 90000ms）；runner 路径 `SCANEVM_DECOMPILE_RUNNER` / `SCANEVM_DECOMPILE_BOOTSTRAP`（镜像内已默认指向 `/app/server-dist/decompile-runner.mjs`、`/app/server/decompile-worker-bootstrap.cjs`）；nginx 的 `scanevm.timeminer.cc` 块应保留 `location ^~ /api/internal/ { return 404; }`（audit worker 走容器内网直连，公网不转发内部接口）。
+- 内部反编译 `POST /api/internal/decompile`：仅 `x-internal-secret` 鉴权（与 audit worker 共享 `WS_INTERNAL_SECRET`），容器需加入 `timeminer_default` 网络供 audit worker 走 `scanevm-web:8100` 调用；并发 `SCANEVM_DECOMPILE_CONCURRENCY`（默认 2）、总超时 `SCANEVM_DECOMPILE_TIMEOUT_MS`（默认 90000ms）；runner 路径 `SCANEVM_DECOMPILE_RUNNER` / `SCANEVM_DECOMPILE_BOOTSTRAP`（镜像内已默认指向 `/app/server-dist/decompile-runner.mjs`、`/app/server/decompile-worker-bootstrap.cjs`）；nginx 的 `scanevm.timeminer.cc` 块应保留 `location ^~ /api/internal { return 404; }`（无尾斜杠，覆盖精确 `/api/internal`；audit worker 走容器内网直连，公网不转发内部接口）。
 - 镜像运行时基于 `node:24-bookworm-slim`（同时承载 Rust API 主进程与 Node runner）；健康检查使用 `node -e fetch(...)`，不依赖 curl。
 - 会话有效期 8h，但每请求按 30s 缓存回查 workspace `session-validate`；工作台不可达时 fail-closed（最多 5s 失败缓存）。
 - 抓取依赖 Sourcify / Etherscan / Blockscout / Routescan 与公共 RPC；被限流时返回 429/502 并提示。可配 `ETHERSCAN_API_KEYS` 提高覆盖。
-- 分析结果与源码缓存落在 `SCANEVM_CACHE_DIR`（容器卷 `timeminer_scanevm-cache`）；清缓存 `docker compose down -v` 或删目录。
+- 分析结果与源码缓存落在 `SCANEVM_CACHE_DIR`（compose 定义卷 `scanevm-cache`，按 compose 项目前缀实际卷名用 `docker volume ls` 确认）；清缓存 `docker compose down -v` 或删目录。
 - `web/dist` 是构建产物（`.gitignore` 排除）；发布时由 Dockerfile 多阶段构建生成。
 - 工作台应用注册：`applications.scanevm` = managed、`https://scanevm.timeminer.cc`、权限键 `scanevm.core.view`；迁移 `workspace/db/migrations/0013_r39_scanevm_web.sql` 幂等更新存量库。
