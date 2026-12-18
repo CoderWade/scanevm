@@ -2,6 +2,7 @@
 /.claude
 /web/node_modules
 /web/dist
+/web/server-dist
 /cache
 .env
 .env.*

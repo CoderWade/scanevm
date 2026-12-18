@@ -21,7 +21,7 @@ use std::time::Instant;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::Router;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -63,6 +63,15 @@ pub struct AppState {
     pub lookup_cache: Arc<Mutex<HashMap<String, LookupCacheEntry>>>,
     /// 限制并发 4byte 查询，避免把上游打到限流/封 IP。
     pub lookup_sem: Arc<Semaphore>,
+    /// 限制并发内部反编译（每个任务会拉起一个 Node runner 进程）。
+    pub decompile_sem: Arc<Semaphore>,
+    /// 单次内部反编译（含两轮 lookup + worker）总超时。
+    pub decompile_timeout_ms: u64,
+    /// Node 反编译 runner 与 worker bootstrap 脚本路径。
+    pub decompile_runner: PathBuf,
+    pub decompile_bootstrap: PathBuf,
+    /// Node 可执行文件名（默认 `node`）。
+    pub node_bin: String,
 }
 
 fn env_trim(key: &str) -> Option<String> {
@@ -107,6 +116,21 @@ pub fn build_state() -> Result<AppState, String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("web/dist"));
     let epoch = env_trim("WS_SESSION_EPOCH").unwrap_or_else(|| "0".to_string());
+    let decompile_concurrency = env_trim("SCANEVM_DECOMPILE_CONCURRENCY")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| (1..=8).contains(v))
+        .unwrap_or(2);
+    let decompile_timeout_ms = env_trim("SCANEVM_DECOMPILE_TIMEOUT_MS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| (5_000..=600_000).contains(v))
+        .unwrap_or(90_000);
+    let decompile_runner = env_trim("SCANEVM_DECOMPILE_RUNNER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/app/server-dist/decompile-runner.mjs"));
+    let decompile_bootstrap = env_trim("SCANEVM_DECOMPILE_BOOTSTRAP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/app/server/decompile-worker-bootstrap.cjs"));
+    let node_bin = env_trim("SCANEVM_NODE_BIN").unwrap_or_else(|| "node".to_string());
     let http = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(1))
         .timeout(std::time::Duration::from_secs(2))
@@ -138,6 +162,11 @@ pub fn build_state() -> Result<AppState, String> {
         scan_sem: Arc::new(Semaphore::new(8)),
         lookup_cache: Arc::new(Mutex::new(HashMap::new())),
         lookup_sem: Arc::new(Semaphore::new(4)),
+        decompile_sem: Arc::new(Semaphore::new(decompile_concurrency)),
+        decompile_timeout_ms,
+        decompile_runner,
+        decompile_bootstrap,
+        node_bin,
     })
 }
 
@@ -169,6 +198,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/contracts/:chain/:address/storage-values",
             post(handlers::v1_storage_values),
         )
+        // 内部服务接口：仅供 audit worker 等内网服务用 x-internal-secret 调用（nginx 屏蔽公网）；
+        // 仅此路由放宽 body limit（默认仍 256KB），其余 /api/internal/* 未匹配路径强制 404（不走 SPA fallback）。
+        .route(
+            "/api/internal/decompile",
+            post(handlers::internal_decompile).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route("/api/internal/*rest", any(handlers::internal_not_found))
         .fallback(handlers::spa_handler)
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(
@@ -254,5 +290,10 @@ pub(crate) fn build_state_for_tests() -> AppState {
         scan_sem: Arc::new(Semaphore::new(2)),
         lookup_cache: Arc::new(Mutex::new(HashMap::new())),
         lookup_sem: Arc::new(Semaphore::new(2)),
+        decompile_sem: Arc::new(Semaphore::new(2)),
+        decompile_timeout_ms: 90_000,
+        decompile_runner: PathBuf::from("/app/server-dist/decompile-runner.mjs"),
+        decompile_bootstrap: PathBuf::from("/app/server/decompile-worker-bootstrap.cjs"),
+        node_bin: "node".into(),
     }
 }

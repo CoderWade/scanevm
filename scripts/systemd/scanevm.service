@@ -13,6 +13,9 @@ Environment=SCANEVM_HOST=127.0.0.1
 Environment=SCANEVM_PORT=8100
 Environment=SCANEVM_STATIC_DIR=/opt/timeminer/scanevm/web/dist
 Environment=SCANEVM_CACHE_DIR=/opt/timeminer/scanevm/cache
+Environment=SCANEVM_DECOMPILE_RUNNER=/opt/timeminer/scanevm/web/server-dist/decompile-runner.mjs
+Environment=SCANEVM_DECOMPILE_BOOTSTRAP=/opt/timeminer/scanevm/web/server/decompile-worker-bootstrap.cjs
+Environment=SCANEVM_NODE_BIN=node
 ExecStart=/opt/timeminer/scanevm/bin/scanevm-api
 Restart=always
 RestartSec=3

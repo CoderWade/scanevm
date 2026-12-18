@@ -18,6 +18,8 @@ services:
       WS_INTERNAL_SECRET: ${WS_INTERNAL_SECRET:-}
       WS_SESSION_EPOCH: ${WS_SESSION_EPOCH:-0}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      SCANEVM_DECOMPILE_CONCURRENCY: ${SCANEVM_DECOMPILE_CONCURRENCY:-2}
+      SCANEVM_DECOMPILE_TIMEOUT_MS: ${SCANEVM_DECOMPILE_TIMEOUT_MS:-90000}
     networks:
       - default
       - timeminer
@@ -26,7 +28,7 @@ services:
     ports:
       - "127.0.0.1:${SCANEVM_PORT:-8110}:8100"
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8100/api/health >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8100/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 30s
       timeout: 5s
       retries: 3

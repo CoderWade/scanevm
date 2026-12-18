@@ -503,6 +503,11 @@ mod tests {
             scan_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             lookup_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             lookup_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            decompile_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            decompile_timeout_ms: 90_000,
+            decompile_runner: std::path::PathBuf::from("/app/server-dist/decompile-runner.mjs"),
+            decompile_bootstrap: std::path::PathBuf::from("/app/server/decompile-worker-bootstrap.cjs"),
+            node_bin: "node".into(),
         }
     }
 

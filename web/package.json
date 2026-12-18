@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && npm run build:runner",
+    "build:runner": "esbuild server-src/decompile-runner.mjs --bundle --platform=node --format=esm --outfile=server-dist/decompile-runner.mjs",
     "typecheck": "tsc -b --noEmit",
     "preview": "vite preview --host 127.0.0.1 --port 5173"
   },
@@ -26,6 +27,7 @@
     "@types/react": "^19.1.13",
     "@types/react-dom": "^19.1.9",
     "@vitejs/plugin-react": "^5.0.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3",
     "vite": "^7.1.0"
   }

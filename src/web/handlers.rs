@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::io::AsyncReadExt;
 
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, Request, State};
@@ -8,6 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 
 use crate::cache::Cache;
 use crate::chains::{resolve_chain, ChainInfo, CHAINS};
@@ -226,6 +230,15 @@ pub async fn gate(State(state): State<AppState>, mut req: Request, next: Next) -
 
     // 健康检查与认证端点在各自 handler 内自行处理
     if path == "/api/health" || path.starts_with("/api/auth/") {
+        return next.run(req).await;
+    }
+
+    // 内部服务接口：统一在此校验 x-internal-secret（不依赖工作台会话，未配置密钥 fail-closed）；
+    // 未匹配路径由 /api/internal/*rest 返回 404，公网入口由 nginx 直接拒绝。
+    if path == "/api/internal" || path.starts_with("/api/internal/") {
+        if !verify_internal_secret(req.headers(), &state.internal_secret) {
+            return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "未授权");
+        }
         return next.run(req).await;
     }
 
@@ -899,34 +912,31 @@ pub struct LookupRequest {
     values: Vec<String>,
 }
 
-/// POST /api/v1/lookup — 代理 api.4byte.sourcify.dev 的 function/event 名称查询。
-/// 只接受 4-byte 选择器（函数/错误）或 32-byte topic，批量上限 50；按单条内存缓存（有界、6h、只缓存命中），
-/// 未命中部分经并发信号量限制后一次批量请求上游；上游禁重定向、响应体上限 2MB。
-pub async fn v1_lookup(
-    State(state): State<AppState>,
-    Extension(_sess): Extension<Session>,
-    Json(req): Json<LookupRequest>,
-) -> std::result::Result<Response, ApiError> {
-    let kind = match req.kind.as_str() {
-        "function" => "function",
-        "event" => "event",
-        other => {
-            return Err(ApiError::bad_input(format!(
-                "非法 kind '{other}'（只支持 function / event）"
-            )))
-        }
-    };
-    let want_len = if kind == "function" { 8 } else { 64 };
-    if req.values.is_empty() {
+fn validate_lookup_kind(kind: &str) -> std::result::Result<usize, ApiError> {
+    match kind {
+        "function" => Ok(8),
+        "event" => Ok(64),
+        other => Err(ApiError::bad_input(format!(
+            "非法 kind '{other}'（只支持 function / event）"
+        ))),
+    }
+}
+
+fn normalize_lookup_values(
+    kind: &str,
+    raw_values: &[String],
+) -> std::result::Result<Vec<String>, ApiError> {
+    let want_len = validate_lookup_kind(kind)?;
+    if raw_values.is_empty() {
         return Err(ApiError::bad_input("values 不能为空"));
     }
-    if req.values.len() > LOOKUP_MAX_VALUES {
+    if raw_values.len() > LOOKUP_MAX_TOTAL_VALUES {
         return Err(ApiError::bad_input(format!(
-            "values 最多 {LOOKUP_MAX_VALUES} 个"
+            "values 最多 {LOOKUP_MAX_TOTAL_VALUES} 个"
         )));
     }
     let mut values: Vec<String> = Vec::new();
-    for raw in &req.values {
+    for raw in raw_values {
         if raw.len() > 80 {
             return Err(ApiError::bad_input("选择器/主题过长"));
         }
@@ -942,7 +952,17 @@ pub async fn v1_lookup(
             values.push(h);
         }
     }
+    Ok(values)
+}
 
+/// 批量查 4byte 名称（缓存优先，未命中按 50 条分组请求上游；有界缓存）。
+async fn lookup_names(
+    state: &AppState,
+    kind: &str,
+    raw_values: &[String],
+) -> std::result::Result<serde_json::Map<String, Value>, ApiError> {
+    validate_lookup_kind(kind)?;
+    let values = normalize_lookup_values(kind, raw_values)?;
     let mut out = serde_json::Map::new();
     let mut missing: Vec<String> = Vec::new();
     {
@@ -963,7 +983,7 @@ pub async fn v1_lookup(
     }
 
     if !missing.is_empty() {
-        let _permit = acquire_lookup(&state).await?;
+        let _permit = acquire_lookup(state).await?;
         let mut fetched: Vec<(String, Vec<String>)> = Vec::new();
         for chunk in missing.chunks(LOOKUP_MAX_VALUES) {
             let query = chunk
@@ -1082,7 +1102,603 @@ pub async fn v1_lookup(
             }
         }
     }
+    Ok(out)
+}
+
+/// POST /api/v1/lookup — 代理 api.4byte.sourcify.dev 的 function/event 名称查询。
+/// 只接受 4-byte 选择器（函数/错误）或 32-byte topic，批量上限 50；按单条内存缓存（有界、6h、只缓存命中），
+/// 未命中部分经并发信号量限制后一次批量请求上游；上游禁重定向、响应体上限 2MB。
+pub async fn v1_lookup(
+    State(state): State<AppState>,
+    Extension(_sess): Extension<Session>,
+    Json(req): Json<LookupRequest>,
+) -> std::result::Result<Response, ApiError> {
+    validate_lookup_kind(&req.kind)?;
+    if req.values.is_empty() {
+        return Err(ApiError::bad_input("values 不能为空"));
+    }
+    if req.values.len() > LOOKUP_MAX_VALUES {
+        return Err(ApiError::bad_input(format!(
+            "values 最多 {LOOKUP_MAX_VALUES} 个"
+        )));
+    }
+    let kind = match req.kind.as_str() {
+        "function" => "function",
+        _ => "event",
+    };
+    let out = lookup_names(&state, kind, &req.values).await?;
     Ok(json_ok(json!({ "kind": kind, "names": out })))
+}
+
+// ---------------------------------------------------------------- internal decompile
+
+const INTERNAL_MAX_BYTECODE_HEX: usize = 300_000;
+const LOOKUP_MAX_TOTAL_VALUES: usize = 4096;
+
+#[derive(Deserialize)]
+pub struct InternalDecompileRequest {
+    chain: String,
+    address: String,
+    #[serde(default)]
+    bytecode: Option<String>,
+}
+
+/// 校验内部调用密钥（`x-internal-secret`）。
+/// 用 SHA-256 摘要做固定长度比较，避免长度/前缀时序泄露；未配置密钥时 fail-closed。
+fn verify_internal_secret(headers: &HeaderMap, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(provided) = headers
+        .get("x-internal-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    let a = Sha256::digest(provided.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn decode_bytecode_hex(raw: &str) -> std::result::Result<Vec<u8>, ApiError> {
+    let trimmed = raw.trim();
+    let h = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if h.is_empty() {
+        return Err(ApiError::bad_input("bytecode 不能为空"));
+    }
+    if h.len() > INTERNAL_MAX_BYTECODE_HEX {
+        return Err(ApiError::bad_input(format!(
+            "bytecode 过大（最多 {INTERNAL_MAX_BYTECODE_HEX} 个 hex 字符）"
+        )));
+    }
+    if h.len() % 2 != 0 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ApiError::bad_input("bytecode 不是合法十六进制"));
+    }
+    let mut out = Vec::with_capacity(h.len() / 2);
+    for i in (0..h.len()).step_by(2) {
+        let byte = u8::from_str_radix(&h[i..i + 2], 16)
+            .map_err(|_| ApiError::bad_input("bytecode 不是合法十六进制"))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// 从字节码 PUSH 立即数提取 4-byte 选择器与 32-byte topic（与前端 `extractSelectorsAndTopics` 同算法）。
+fn extract_selectors_and_topics(code: &[u8]) -> (Vec<String>, Vec<String>) {
+    let mut fours: Vec<String> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut seen_fours = std::collections::HashSet::new();
+    let mut seen_words = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < code.len() {
+        let op = code[i];
+        if (96..=127).contains(&op) {
+            let n = (op - 95) as usize;
+            if i + 1 + n <= code.len() {
+                let data = &code[i + 1..i + 1 + n];
+                if n == 4 {
+                    let h = to_hex(data);
+                    if seen_fours.insert(h.clone()) {
+                        fours.push(h);
+                    }
+                } else if n == 32 {
+                    let h = to_hex(data);
+                    if seen_words.insert(h.clone()) {
+                        words.push(h);
+                    }
+                } else if n > 4 && data[4..].iter().all(|b| *b == 0) {
+                    let h = to_hex(&data[..4]);
+                    if seen_fours.insert(h.clone()) {
+                        fours.push(h);
+                    }
+                }
+            }
+            i += n;
+        }
+        i += 1;
+    }
+    (fours, words)
+}
+
+fn type_byte_size_evmole(t: &str) -> usize {
+    if t == "address" {
+        return 20;
+    }
+    if t == "bool" {
+        return 1;
+    }
+    let (kind, digits) = if let Some(rest) = t.strip_prefix("uint") {
+        ("int", rest)
+    } else if let Some(rest) = t.strip_prefix("int") {
+        ("int", rest)
+    } else if let Some(rest) = t.strip_prefix("bytes") {
+        ("bytes", rest)
+    } else {
+        return 0;
+    };
+    if kind == "bytes" {
+        return digits.parse::<usize>().unwrap_or(0);
+    }
+    if digits.is_empty() {
+        32
+    } else {
+        digits.parse::<usize>().map(|bits| bits / 8).unwrap_or(0)
+    }
+}
+
+fn readable_storage_type(t: &str) -> bool {
+    !t.starts_with("mapping(")
+        && (type_byte_size_evmole(t) > 0 || t == "string" || t == "bytes" || t.ends_with("[]"))
+}
+
+/// 可安全读初值的存储槽（与前端 `storageSlotsToRead` 同一规则；上限 256 与 storage-values 一致）。
+fn storage_slots_from_contract(contract: &evmole::Contract) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut slots = Vec::new();
+    if let Some(records) = &contract.storage {
+        for rec in records {
+            if !readable_storage_type(&rec.r#type) {
+                continue;
+            }
+            let slot = format!("0x{}", to_hex(&rec.slot));
+            if seen.insert(slot.clone()) {
+                slots.push(slot);
+                if slots.len() >= STORAGE_VALUES_MAX {
+                    break;
+                }
+            }
+        }
+    }
+    slots
+}
+
+async fn acquire_decompile(
+    state: &AppState,
+) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    let sem = state.decompile_sem.clone();
+    match tokio::time::timeout(std::time::Duration::from_secs(30), sem.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "反编译服务不可用",
+        )),
+        Err(_) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "反编译繁忙，请稍后重试",
+        )),
+    }
+}
+
+const RUNNER_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const RUNNER_MAX_STDERR_BYTES: usize = 64 * 1024;
+const RUNNER_OWN_RETRY_MIN_BUDGET_MS: u64 = 20_000;
+
+async fn read_pipe_limited<R: tokio::io::AsyncRead + Unpin>(pipe: R, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut limited = pipe.take(limit as u64);
+    let _ = limited.read_to_end(&mut buf).await;
+    buf
+}
+
+fn remaining_budget_ms(deadline: std::time::Instant) -> u64 {
+    deadline
+        .checked_duration_since(std::time::Instant::now())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn run_node_decompile(
+    state: &AppState,
+    payload: &Value,
+    budget_ms: u64,
+) -> std::result::Result<Value, ApiError> {
+    if budget_ms < 1_000 {
+        return Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "scanevm 反编译超时",
+        ));
+    }
+    // 每轮 worker 超时不超过一半预算（owner 重试合计不超过该轮预算）
+    let worker_timeout_ms = (budget_ms / 2).clamp(3_000, 30_000);
+    let mut cmd = tokio::process::Command::new(&state.node_bin);
+    cmd.arg("--max-old-space-size=512")
+        .arg(&state.decompile_runner)
+        .arg(&state.decompile_bootstrap)
+        .arg(state.static_dir.join("decompile-worker.js"))
+        .arg(state.static_dir.join("bytecode-worker.js"))
+        .arg(state.static_dir.join("evmole.wasm"))
+        .env("SCANEVM_DECOMPILE_SKIP_ASM", "1")
+        .env("SCANEVM_DECOMPILE_WORKER_TIMEOUT_MS", worker_timeout_ms.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("无法启动反编译 runner: {e}"),
+        )
+    })?;
+    let input = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let write_result = async {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "runner stdin 不可用")
+        })?;
+        stdin.write_all(&input).await.map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("写入 runner 输入失败: {e}"),
+            )
+        })?;
+        drop(stdin);
+        Ok::<(), ApiError>(())
+    }
+    .await;
+    if let Err(err) = write_result {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(err);
+    }
+
+    let stdout_pipe = child.stdout.take().ok_or_else(|| {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "runner stdout 不可用")
+    })?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "runner stderr 不可用")
+    })?;
+    let read_out = tokio::spawn(read_pipe_limited(stdout_pipe, RUNNER_MAX_STDOUT_BYTES));
+    let read_err = tokio::spawn(read_pipe_limited(stderr_pipe, RUNNER_MAX_STDERR_BYTES));
+    let timeout = std::time::Duration::from_millis(budget_ms);
+    let wait_result = tokio::time::timeout(timeout, async {
+        let status = child.wait().await.map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("等待 runner 失败: {e}"),
+            )
+        })?;
+        let stdout = read_out.await.unwrap_or_default();
+        let stderr = read_err.await.unwrap_or_default();
+        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), ApiError>((status, stdout, stderr))
+    })
+    .await;
+    let (status, stdout, stderr) = match wait_result {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                "scanevm 反编译超时",
+            ));
+        }
+    };
+    // runner 约定：成功/失败都把 JSON 写到 stdout（失败时 exitCode=1），
+    // 先尝试解析 stdout，能拿到具体 error 就不必只报 stderr。
+    let parsed: Option<Value> = serde_json::from_slice(&stdout).ok();
+    if let Some(value) = &parsed {
+        if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            if !status.success() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "decompile_failed",
+                    "scanevm runner 异常退出",
+                ));
+            }
+            return Ok(value.clone());
+        }
+        let msg = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("反编译失败");
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "decompile_failed",
+            format!("scanevm 反编译失败: {}", msg.chars().take(300).collect::<String>()),
+        ));
+    }
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    let tail: String = stderr_text.trim().chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+    Err(ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "decompile_failed",
+        format!("scanevm runner 返回非 JSON（exit={status}）: {tail}"),
+    ))
+}
+
+/// 未匹配的 `/api/internal/*` 路径：不落入 SPA fallback，统一 404。
+pub async fn internal_not_found() -> Response {
+    error_response(StatusCode::NOT_FOUND, "not_found", "not found")
+}
+
+/// POST /api/internal/decompile — 内部反编译接口（audit worker 调用）。
+/// 输入 `{ chain, address, bytecode? }`；输出与源站一致的 `Decompiled.sol`（含存储默认值/函数事件名）。
+pub async fn internal_decompile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalDecompileRequest>,
+) -> std::result::Result<Response, ApiError> {
+    if !verify_internal_secret(&headers, &state.internal_secret) {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "未授权"));
+    }
+    let chain = assert_chain(&req.chain)?;
+    let address = normalize_address(&req.address)?;
+    let code = match req
+        .bytecode
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => decode_bytecode_hex(raw)?,
+        None => {
+            let cfg = Config::load();
+            let es = etherscan_for(&cfg, &chain);
+            let reader = Reader::new(chain, es.as_ref(), false);
+            reader.code(&address).await.map_err(ApiError::from)?
+        }
+    };
+    if code.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "not_contract",
+            "该地址没有合约代码",
+        ));
+    }
+    if code.len() * 2 > INTERNAL_MAX_BYTECODE_HEX {
+        return Err(ApiError::bad_input("bytecode 过大"));
+    }
+
+    let _permit = acquire_decompile(&state).await?;
+    let started = std::time::Instant::now();
+    // 整请求 deadline：lookup/存储/两轮 runner 共享同一预算，避免叠加突破 upstream 超时。
+    let deadline =
+        started + std::time::Duration::from_millis(state.decompile_timeout_ms.max(5_000));
+    let display_address = checksum(&address);
+    let size = code.len();
+    let codehash = keccak_hex(&code);
+
+    // 与前端一致：先用 evmole 拿存储布局，供批量读取链上初值（仅简单类型槽位）
+    let code_for_evmole = code.clone();
+    let contract_info = tokio::task::spawn_blocking(move || {
+        evmole::contract_info(
+            evmole::ContractInfoArgs::new(&code_for_evmole)
+                .with_selectors()
+                .with_arguments()
+                .with_state_mutability()
+                .with_storage()
+                .with_metadata()
+                .with_proxy(),
+        )
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("evmole 分析失败: {e}"),
+        )
+    })?;
+
+    let (fours, topics) = extract_selectors_and_topics(&code);
+    let mut lookup_degraded = false;
+    let (fn_names, ev_names) = tokio::join!(
+        lookup_names(&state, "function", &fours),
+        lookup_names(&state, "event", &topics)
+    );
+    let mut functions_map = match fn_names {
+        Ok(map) => map,
+        Err(_) => {
+            lookup_degraded = true;
+            serde_json::Map::new()
+        }
+    };
+    let mut events_map = match ev_names {
+        Ok(map) => map,
+        Err(_) => {
+            lookup_degraded = true;
+            serde_json::Map::new()
+        }
+    };
+
+    let slots = storage_slots_from_contract(&contract_info);
+    let mut storage_json = Value::Null;
+    let mut storage_degraded = false;
+    if !slots.is_empty() {
+        let cfg = Config::load();
+        let es = etherscan_for(&cfg, &chain);
+        let reader = Reader::new(chain, es.as_ref(), false);
+        match reader.storage_values(&address, &slots).await {
+            Ok(read) => {
+                let mut words = serde_json::Map::new();
+                for (slot, word) in slots.iter().zip(read.words.iter()) {
+                    words.insert(slot.clone(), Value::String(word.clone()));
+                }
+                storage_json = json!({
+                    "block": read.block,
+                    "host": read.host,
+                    "words": words,
+                });
+            }
+            Err(_) => storage_degraded = true,
+        }
+    }
+
+    let about = json!({
+        "chain": chain.title,
+        "address": display_address,
+        "size": size,
+        "codehash": codehash,
+    });
+    let code_hex = format!("0x{}", to_hex(&code));
+    let info_json = serde_json::to_value(&contract_info).unwrap_or(Value::Null);
+    let mut payload = json!({
+        "code": code_hex,
+        "info": info_json,
+        "names": {
+            "functions": Value::Object(functions_map.clone()),
+            "events": Value::Object(events_map.clone()),
+            "errors": {},
+        },
+        "storage": storage_json,
+        "about": about,
+    });
+    let mut result =
+        run_node_decompile(&state, &payload, remaining_budget_ms(deadline)).await?;
+    let mut metadata = result.get("metadata").cloned().unwrap_or_else(|| json!({}));
+
+    // worker 标出的、不在字节码 PUSH 扫描里的未知选择器/主题再查一轮（与前端一致）
+    let unnamed: Vec<String> = metadata
+        .get("unnamed")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !unnamed.is_empty() {
+        let extra_fns: Vec<String> = unnamed
+            .iter()
+            .filter(|s| {
+                s.len() == 8
+                    && s.chars().all(|c| c.is_ascii_hexdigit())
+                    && !functions_map.contains_key(s.as_str())
+            })
+            .cloned()
+            .collect();
+        let extra_topics: Vec<String> = unnamed
+            .iter()
+            .filter(|s| {
+                s.len() == 64
+                    && s.chars().all(|c| c.is_ascii_hexdigit())
+                    && !events_map.contains_key(s.as_str())
+            })
+            .cloned()
+            .collect();
+        let mut added_names = false;
+        if !extra_fns.is_empty() {
+            match lookup_names(&state, "function", &extra_fns).await {
+                Ok(more) => {
+                    for (k, v) in more {
+                        functions_map.insert(k, v);
+                        added_names = true;
+                    }
+                }
+                Err(_) => lookup_degraded = true,
+            }
+        }
+        if !extra_topics.is_empty() {
+            match lookup_names(&state, "event", &extra_topics).await {
+                Ok(more) => {
+                    for (k, v) in more {
+                        events_map.insert(k, v);
+                        added_names = true;
+                    }
+                }
+                Err(_) => lookup_degraded = true,
+            }
+        }
+        if added_names {
+            let remaining = remaining_budget_ms(deadline);
+            if remaining >= RUNNER_OWN_RETRY_MIN_BUDGET_MS {
+                payload["names"] = json!({
+                    "functions": Value::Object(functions_map.clone()),
+                    "events": Value::Object(events_map.clone()),
+                    "errors": {},
+                });
+                result = run_node_decompile(&state, &payload, remaining).await?;
+                metadata = result.get("metadata").cloned().unwrap_or_else(|| json!({}));
+            } else {
+                // 预算不足：跳过第二轮重跑，保留首轮结果（补到的名字只进 lookup 统计）
+                lookup_degraded = true;
+            }
+        }
+    }
+
+    let source_code = result
+        .get("sourceCode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if source_code.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "decompile_failed",
+            "scanevm 未返回可用反编译源码",
+        ));
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let resolved = |map: &serde_json::Map<String, Value>| -> usize {
+        map.values()
+            .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+            .count()
+    };
+    let fn_resolved = resolved(&functions_map);
+    let ev_resolved = resolved(&events_map);
+    Ok(json_ok(json!({
+        "ok": true,
+        "engine": "scanevm",
+        "chain": chain.name,
+        "address": display_address,
+        "sourceCode": source_code,
+        "metadata": {
+            "engine": "scanevm",
+            "durationMs": duration_ms,
+            "sourceLength": source_code.len(),
+            "lookup": {
+                "functions": fn_resolved,
+                "events": ev_resolved,
+                "degraded": lookup_degraded,
+            },
+            "storage": {
+                "slots": slots.len(),
+                "read": !storage_json.is_null(),
+                "degraded": storage_degraded,
+            },
+            "worker": metadata,
+        },
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1407,5 +2023,53 @@ mod tests {
         let out = code_response(&chain, "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", &code);
         assert_eq!(out["size"], 23);
         assert!(out["delegation"].as_str().unwrap().starts_with("0x"));
+    }
+
+    #[test]
+    fn internal_secret_and_bytecode_validation() {
+        let mut headers = HeaderMap::new();
+        assert!(!verify_internal_secret(&headers, "secret-value-that-is-long-enough"));
+        headers.insert("x-internal-secret", "secret-value-that-is-long-enough".parse().unwrap());
+        assert!(verify_internal_secret(&headers, "secret-value-that-is-long-enough"));
+        assert!(!verify_internal_secret(&headers, "other-secret-value-that-is-long-enough"));
+        assert!(!verify_internal_secret(&headers, ""));
+        headers.insert("x-internal-secret", "short".parse().unwrap());
+        assert!(!verify_internal_secret(&headers, "secret-value-that-is-long-enough"));
+
+        assert_eq!(decode_bytecode_hex("0x60016002").unwrap(), vec![0x60, 0x01, 0x60, 0x02]);
+        assert_eq!(decode_bytecode_hex("6001").unwrap(), vec![0x60, 0x01]);
+        assert!(decode_bytecode_hex("").is_err());
+        assert!(decode_bytecode_hex("0x").is_err());
+        assert!(decode_bytecode_hex("0x123").is_err());
+        assert!(decode_bytecode_hex("0xzz").is_err());
+        assert!(decode_bytecode_hex(&format!("0x{}", "a".repeat(INTERNAL_MAX_BYTECODE_HEX + 2))).is_err());
+    }
+
+    #[test]
+    fn selector_and_topic_extraction_and_storage_rules() {
+        // PUSH4 a9059cbb + PUSH32 ddf252ad... + PUSH4 0902f1ac + PUSH32 word-with-non-zero-tail (not selector)
+        let mut code = vec![0x63, 0xa9, 0x05, 0x9c, 0xbb];
+        code.push(0x7f);
+        let mut topic = vec![0xdd; 32];
+        topic[0] = 0xdd;
+        code.extend_from_slice(&topic);
+        code.extend_from_slice(&[0x63, 0x09, 0x02, 0xf1, 0xac]);
+        let (fours, words) = extract_selectors_and_topics(&code);
+        assert!(fours.contains(&"a9059cbb".to_string()));
+        assert!(fours.contains(&"0902f1ac".to_string()));
+        assert_eq!(words.len(), 1);
+        assert!(words[0].starts_with("dddddddd"));
+
+        assert!(readable_storage_type("address"));
+        assert!(readable_storage_type("uint256"));
+        assert!(readable_storage_type("bytes32"));
+        assert!(readable_storage_type("string"));
+        assert!(readable_storage_type("uint256[]"));
+        assert!(!readable_storage_type("mapping(address => uint256)"));
+        assert_eq!(type_byte_size_evmole("address"), 20);
+        assert_eq!(type_byte_size_evmole("uint256"), 32);
+        assert_eq!(type_byte_size_evmole("uint8"), 1);
+        assert_eq!(type_byte_size_evmole("bytes4"), 4);
+        assert_eq!(type_byte_size_evmole("uint256[]"), 0);
     }
 }
